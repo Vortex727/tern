@@ -28,7 +28,7 @@
 //! back). Esc in the search field closes it, focus returning to the list.
 
 use std::{
-	cell::Cell,
+	cell::{Cell, RefCell},
 	path::{Path, PathBuf},
 	rc::Rc,
 	time::Duration,
@@ -36,10 +36,14 @@ use std::{
 
 use stencil_color::{Rgb8, Rgba};
 use stencil_git::{
-	graph::{Segment, Y},
+	graph::{
+		DEFAULT_COLUMN_ORDER, GraphColumn, RowStatsConstraints, SearchMode, Segment, Y,
+		changes_glass_bar_pcts, format_compact_delta, format_files_count, redistribute_resize,
+		reorder_columns, unique_authors,
+	},
 	model::{Change, RefKind, RefLabel, Snapshot, WorktreeKind, short},
 	ops::Op,
-	repo::{RepoSession, Selection},
+	repo::{CommitStatsCache, RepoSession, Selection},
 };
 use stencil_hash::HashSet;
 use stencil_i18n::tr;
@@ -49,7 +53,9 @@ use stencil_ui::{
 	Document, Event, EventKind, Items, Key, NodeId, PaintCx, Painted, PointerButton,
 	RetainedComponent, ScrollBehavior, Tag,
 	css::{Length, Property as P, Transform},
-	gfx, ui,
+	gfx,
+	top_layer::LayerTier,
+	ui,
 };
 use tern_icons::Icon;
 
@@ -104,8 +110,6 @@ const REFS_DEFAULT: f32 = 180.0;
 const REFS_MIN: f32 = 100.0;
 /// Narrowest lanes column (px; fits the "Graph" heading).
 const LANES_MIN: f32 = 52.0;
-/// Default message column width (px).
-const MSG_DEFAULT: f32 = 420.0;
 /// Narrowest message column (px).
 const MSG_MIN: f32 = 160.0;
 /// Author column width (px).
@@ -134,6 +138,60 @@ const SKELETON_ROWS: usize = 14;
 const FOOT_H: f32 = 56.0;
 /// Footer height of the empty-repository card (px).
 const EMPTY_H: f32 = 280.0;
+/// Width reserved on the last visible column for the vertical scrollbar (px).
+const SCROLLBAR_RESERVE: f32 = 14.0;
+/// Horizontal pointer travel (px) before a header press starts reordering.
+const COL_DRAG_THRESHOLD: f32 = 5.0;
+/// Extra rows above and below the viewport included in async diffstat batches.
+const STATS_OVERSCAN: usize = 24;
+/// Quantized row-page stride for diffstat viewport requests so scrolling
+/// within a page triggers zero redundant work.
+const STATS_PAGE_ROWS: usize = 64;
+/// Initial visible commit count requested for diffstats before scroll settles.
+const STATS_INITIAL_WINDOW: usize = 60;
+/// Gap between the Author filter popover and viewport edges (px).
+const POP_EDGE: f32 = 8.0;
+/// Gap between the Author filter popover and its header button (px).
+const POP_GAP: f32 = 4.0;
+
+/// CSS class for a graph column's header and row cells.
+const fn col_class(col: GraphColumn) -> &'static str {
+	match col {
+		GraphColumn::Ref => "kg-refs",
+		GraphColumn::Graph => "kg-lanes",
+		GraphColumn::Message => "kg-msg",
+		GraphColumn::Author => "kg-author",
+		GraphColumn::Changes => "kg-changes",
+		GraphColumn::Datetime => "kg-date",
+		GraphColumn::Sha => "kg-sha",
+	}
+}
+
+/// Icon shown when a graph column header collapses below its `show_icon_width`.
+const fn col_icon(col: GraphColumn) -> Icon {
+	match col {
+		GraphColumn::Ref => Icon::Branch,
+		GraphColumn::Graph => Icon::Commit,
+		GraphColumn::Message => Icon::Message,
+		GraphColumn::Author => Icon::User,
+		GraphColumn::Changes => Icon::Diff,
+		GraphColumn::Datetime => Icon::Clock,
+		GraphColumn::Sha => Icon::Hash,
+	}
+}
+
+/// Localized header label for a graph column.
+fn col_label(col: GraphColumn) -> std::borrow::Cow<'static, str> {
+	match col {
+		GraphColumn::Ref => tr!("git.graph.branch_tag"),
+		GraphColumn::Graph => tr!("git.graph.graph"),
+		GraphColumn::Message => tr!("git.graph.commit_message"),
+		GraphColumn::Author => tr!("git.graph.author"),
+		GraphColumn::Changes => tr!("git.graph.changes"),
+		GraphColumn::Datetime => tr!("git.graph.date"),
+		GraphColumn::Sha => tr!("git.graph.sha"),
+	}
+}
 
 /// Lane colors in the light theme (`--lane-N` in `git-graph.css`).
 const LANES_LIGHT: [Rgb8; 10] = [
@@ -173,27 +231,41 @@ pub fn lane_color(i: u8, dark: bool) -> Rgba {
 #[derive(Default)]
 pub struct Graph {
 	/// `.kg`, the graph root.
-	root:             NodeId,
+	root:                NodeId,
 	/// Mounted rows.
-	slots:            Vec<Slot>,
+	slots:               Vec<Slot>,
 	/// What the rows show.
-	model:            Option<Model>,
+	model:               Option<Model>,
 	/// Bumped when history, the repository, the columns or the
 	/// working-tree rows' placement change: every slot refills.
-	epoch:            u64,
+	epoch:               u64,
 	/// Bumped when only the working-tree rows' labels or counts change
 	/// (every poll while files are edited): those rows refill, commit rows
 	/// keep their nodes, so a click in progress on one is not lost.
-	labels:           u64,
+	labels:              u64,
+	/// Last applied [`RepoSession::stats_version`] (tracked independently from
+	/// [`Self::epoch`] so arriving diffstats patch only `.kg-changes` in place).
+	stats_version:       u64,
+	/// Last quantized diffstat page
+	/// `(history, epoch, stats_evictions, show_changes, start, end)` already
+	/// scanned for missing commit diffstats.
+	stats_page:          Option<(u64, u64, u64, bool, usize, usize)>,
 	/// The lane painters draw dark-theme colors.
-	dark:             Rc<Cell<bool>>,
+	dark:                Rc<Cell<bool>>,
 	/// A column grip being dragged.
-	resize:           Option<Resize>,
+	resize:              Option<Resize>,
+	/// Set when a column drag changed a layout-dependent width (`Ref` / phone
+	/// `Graph`); deferred until pointer release so dragging stays smooth.
+	resize_needs_refill: bool,
+	/// A column header being dragged horizontally to reorder.
+	col_drag:            Option<ColDrag>,
+	/// Open Author filter popover anchored to the Author column header.
+	author_pop:          Option<AuthorPop>,
 	/// The rows are the phone's (two lines, no bands): the lane painters
 	/// read it.
-	phone:            Rc<Cell<bool>>,
+	phone:               Rc<Cell<bool>>,
 	/// The phone's pages ([`super::pages`]).
-	pub(super) pages: super::pages::State,
+	pub(super) pages:    super::pages::State,
 }
 
 /// One mounted virtual row.
@@ -208,6 +280,11 @@ struct Slot {
 /// The row's last content revision; commit rows ignore label-only updates.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Filled(u64, u64);
+
+/// The last [`RepoSession::stats_version`] patched into a mounted row's
+/// `.kg-changes` cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StatsFilled(u64);
 
 /// A row's selection and search classes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -237,8 +314,29 @@ struct Model {
 	/// [`RepoSession::history`](stencil_git::repo::RepoSession::history)
 	/// the rows were built from.
 	history: u64,
-	/// Working-tree rows on top.
+	/// Working-tree rows on top (empty while the commit list is filtered).
 	wips:    Vec<Wip>,
+	/// When filtered by author or search-filter mode, the visible indices into
+	/// `snap.commits` in graph order.
+	visible: Option<Rc<Vec<usize>>>,
+}
+
+impl Model {
+	/// Number of commit rows currently displayed.
+	fn commit_len(&self, snap: &Snapshot) -> usize {
+		self
+			.visible
+			.as_ref()
+			.map_or(snap.commits.len(), |v| v.len())
+	}
+
+	/// Maps a displayed commit row index to its index in `snap.commits`.
+	fn commit_index(&self, row: usize) -> Option<usize> {
+		match &self.visible {
+			Some(v) => v.get(row).copied(),
+			None => Some(row),
+		}
+	}
 }
 
 /// A working-tree row.
@@ -276,61 +374,112 @@ impl Wip {
 	}
 }
 
-/// Column widths and visibility.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Column widths, order and visibility.
+#[derive(Clone, Debug, PartialEq)]
 struct Cols {
-	/// Branch/Tag width.
-	refs:    f32,
-	/// Lanes width.
-	lanes:   f32,
-	/// The lanes are wider than [`Cols::lanes`] and cut at its edge.
-	clipped: bool,
-	/// Message width (it gives way when the panel is narrow).
-	msg:     f32,
-	/// Author column shown.
-	author:  bool,
-	/// Date column shown.
-	date:    bool,
-	/// SHA column shown.
-	sha:     bool,
+	/// Visible columns in left-to-right display order.
+	visible:          Vec<GraphColumn>,
+	/// Current width (px) of each visible column, parallel to [`Self::visible`].
+	widths:           Vec<f32>,
+	/// Unconstrained content width of the `Graph` lanes column (px).
+	graph_content_w:  f32,
+	/// The lanes are wider than the `Graph` column's width and cut at its edge.
+	clipped:          bool,
+	/// Last-column vertical scrollbar reserve (px).
+	scrollbar_w:      f32,
+	/// Whether `Message` has an explicit user-resized width (else auto-fit).
+	message_explicit: bool,
 }
 
 impl Cols {
-	/// The narrowest row before the graph scrolls sideways (the message
-	/// gives way down to [`MSG_MIN`] first).
+	/// Current width of `col`, or its default width when hidden.
+	fn width_of(&self, col: GraphColumn) -> f32 {
+		self
+			.visible
+			.iter()
+			.position(|&c| c == col)
+			.and_then(|i| self.widths.get(i).copied())
+			.unwrap_or_else(|| match col {
+				GraphColumn::Graph => self.graph_content_w.min(AUTO_LANES_MAX),
+				other => other.meta().default_width,
+			})
+	}
+
+	/// Whether `col` is currently visible.
+	fn shows(&self, col: GraphColumn) -> bool {
+		self.visible.contains(&col)
+	}
+
+	/// The narrowest row before the graph scrolls sideways: an auto-fit
+	/// `Message` column gives way down to its minimum width first, while an
+	/// explicitly resized `Message` column counts its full width so dragging
+	/// tracks 1:1 from any starting width with no dead zone or snap cliff.
 	fn total(&self) -> f32 {
-		let optional = |on: bool, w: f32| if on { w } else { 0.0 };
-		self.refs
-			+ self.lanes
-			+ MSG_MIN
-			+ optional(self.author, AUTHOR_W)
-			+ optional(self.date, DATE_W)
-			+ optional(self.sha, SHA_W)
+		let n = self.visible.len();
+		self
+			.visible
+			.iter()
+			.zip(&self.widths)
+			.enumerate()
+			.map(|(i, (&col, &w))| {
+				if col == GraphColumn::Message && !self.message_explicit {
+					col.effective_min_width(i + 1 == n, self.graph_content_w, self.scrollbar_w)
+				} else {
+					w
+				}
+			})
+			.sum()
 	}
 }
 
-/// A resizable column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Col {
-	/// Branch/Tag.
-	Refs,
-	/// Lanes.
-	Lanes,
-	/// Message.
-	Msg,
-}
-
-/// A grip drag in progress: the column, pointer x and width at press.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A grip drag in progress: the column, initial widths, pointer x and zoom.
+#[derive(Clone, Debug, PartialEq)]
 struct Resize {
 	/// Which column.
-	col: Col,
+	col:              GraphColumn,
+	/// Its index in [`Self::visible`].
+	idx:              usize,
+	/// Visible columns at press.
+	visible:          Vec<GraphColumn>,
+	/// Initial widths of all visible columns at press (px at the graph's zoom).
+	initial:          Vec<f32>,
+	/// Whether `graph_column_width` was `None` (auto-fit) at press.
+	graph_was_auto:   bool,
+	/// Whether `message_column_width` was `None` (auto-fit) at press.
+	message_was_auto: bool,
 	/// Pointer x at press.
-	x0:  f32,
-	/// Width at press (px at the graph's zoom).
-	w0:  f32,
+	x0:               f32,
 	/// The graph's zoom at press.
-	z:   stencil_ui::Zoom,
+	z:                stencil_ui::Zoom,
+}
+
+/// Horizontal column-header drag-to-reorder state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColDrag {
+	/// Column being dragged.
+	col:    GraphColumn,
+	/// Pointer x at press.
+	x0:     f32,
+	/// Drag has passed [`COL_DRAG_THRESHOLD`].
+	active: bool,
+	/// Hovered destination `(column, drop_after)`.
+	target: Option<(GraphColumn, bool)>,
+}
+
+/// Open Author filter popover anchored to the Author column header.
+#[derive(Clone, Debug)]
+struct AuthorPop {
+	/// The `.pop.kg-af-pop` layer node.
+	layer:     NodeId,
+	/// The Author column header filter button that opened the popover.
+	anchor:    NodeId,
+	/// The search input inside the popover.
+	input:     NodeId,
+	/// Current search query filtering the author list inside the popover.
+	query:     String,
+	/// Last rendered author row count, used to reposition a top-flipped popover
+	/// when filtering changes its height.
+	row_count: Option<usize>,
 }
 
 /// What the footer under the rows shows.
@@ -344,6 +493,11 @@ enum Foot {
 	Empty {
 		/// The working tree has changes to commit.
 		dirty: bool,
+	},
+	/// Commits exist, but none pass the active author/search filter.
+	FilteredEmpty {
+		/// Older unloaded history may still contain matching commits.
+		has_more: bool,
 	},
 	/// Older history is loading.
 	Loading,
@@ -367,6 +521,8 @@ impl Foot {
 			}
 		} else if repo.loading_more() {
 			Self::Loading
+		} else if repo.is_graph_filtered() && repo.visible_commits().is_empty() {
+			Self::FilteredEmpty { has_more: snap.has_more }
 		} else if snap.has_more {
 			Self::More
 		} else {
@@ -381,7 +537,7 @@ impl Foot {
 			Self::None => 0.0,
 			Self::Skeleton => SKELETON_ROWS as f32 * ROW_H,
 			Self::Empty { .. } => EMPTY_H,
-			Self::Loading | Self::More | Self::End(_) => FOOT_H,
+			Self::FilteredEmpty { .. } | Self::Loading | Self::More | Self::End(_) => FOOT_H,
 		}
 	}
 }
@@ -669,6 +825,7 @@ fn slot(app: &Tern, id: u64, item: usize) -> Option<Slot> {
 enum GraphAction {
 	OpenSearch,
 	Search,
+	ToggleSearchMode,
 	StepSearch(isize),
 	CloseSearch,
 	SelectMainWip,
@@ -708,6 +865,10 @@ fn on_action(app: &mut Tern, id: u64, action: &GraphAction) {
 				.with(&root, |repo, _| repo.set_search(query));
 			app.render();
 		},
+		GraphAction::ToggleSearchMode => {
+			super::with_repo(app, id, |repo, _| repo.toggle_search_mode());
+			app.render();
+		},
 		GraphAction::StepSearch(delta) => step_search(app, id, *delta),
 		GraphAction::CloseSearch => close_search(app, id),
 		GraphAction::SelectMainWip => select_tree(app, id, None),
@@ -743,6 +904,7 @@ struct History;
 #[derive(Clone, Copy, Default)]
 struct HistoryHandle {
 	input:    NodeId,
+	track:    NodeId,
 	scroller: NodeId,
 	rows:     NodeId,
 }
@@ -805,14 +967,21 @@ fn history_view(
 	let search = repo.and_then(|r| r.search.as_ref());
 	let opening = search.is_some() && !ui.has_class(root, "searching");
 	let active = search.filter(|s| !s.query.trim().is_empty());
+	let filter_mode = search.is_some_and(|s| s.mode == SearchMode::Filter);
 	let no_matches = active.is_some_and(|s| s.hits.is_empty());
 	let count = match active {
 		Some(_) if no_matches => tr!("git.graph.no_matches").into_owned(),
 		Some(s) => tr!("git.graph.value_of_count", value = s.cur + 1, count = s.hits.len()),
 		None => String::new(),
 	};
+	let filter_title = if filter_mode {
+		tr!("git.graph.show_all_commits")
+	} else {
+		tr!("git.graph.filter_matching_commits")
+	};
 	let mut input = NodeId::default();
 	let mut head = NodeId::default();
+	let mut track = NodeId::default();
 	let mut scroller = NodeId::default();
 	let mut rows = NodeId::default();
 	let mut foot = NodeId::default();
@@ -832,6 +1001,13 @@ fn history_view(
 					on:input={GraphAction::Search}
 					on:keydown={|doc, ev| on_search_key(doc, ev)}/>
 				<span class="kg-count" class:none={no_matches}>{count}</span>
+				if !phone {
+					<button class="icon-btn kg-filter-btn" class:on={filter_mode}
+						aria-pressed={filter_mode.to_string()}
+						title={filter_title}
+						aria-label={tr!("git.graph.filter_matching_commits")}
+						on:click={GraphAction::ToggleSearchMode}><i:funnel/></button>
+				}
 				<button class="icon-btn"
 					title={super::spelled(&tr!("git.graph.previous_match"), "shift+enter")}
 					aria-label={tr!("git.graph.previous_match")}
@@ -845,7 +1021,22 @@ fn history_view(
 					aria-label={tr!("git.graph.close_search")}
 					on:click={GraphAction::CloseSearch}><i:x/></button>
 			</div>
-			<div ref={&mut head} class="kg-head"/>
+			<div ref={&mut head} class="kg-head">
+				<div ref={&mut track} class="kg-track"/>
+				if !phone {
+					<button class="icon-btn kg-h-btn kg-head-gear"
+						title={tr!("git.graph.column_settings")}
+						aria-label={tr!("git.graph.column_settings")}
+						on:pointerdown={|_, ev: &mut Event| ev.stop()}
+						on:click={move |doc: &mut Document, ev: &mut Event| {
+							ev.stop();
+							let anchor = ev.current;
+							crate::view::defer(doc, move |app| {
+								header_menu_below(app, id, anchor);
+							});
+						}}><i:columns-cog/></button>
+				}
+			</div>
 			<div ref={&mut scroller} class="kg-scroll" tabindex="0" role="grid"
 				aria-label={tr!("git.graph.commit_history")}>
 				<div ref={&mut rows} class="kg-rows"/>
@@ -859,53 +1050,41 @@ fn history_view(
 	}
 	let next = Foot::for_repo(repo);
 	ui.memo::<Foot, _>(foot, next, |doc, node| set_foot(doc, node, next));
-	let handle = HistoryHandle { input, scroller, rows };
+	let handle = HistoryHandle { input, track, scroller, rows };
 	if !mount {
 		return handle;
 	}
 	let _ = stencil_kit::Scrollbar::attach(ui, bar_host, scroller).observe_content(ui, rows);
 
-	let mut track = NodeId::default();
-	let mut g_refs = NodeId::default();
-	let mut g_lanes = NodeId::default();
-	let mut g_msg = NodeId::default();
-	ui!(patch ui, head =>
-		<div class="kg-head">
-			<div ref={&mut track} class="kg-track">
-				<div class="kg-h kg-refs"><span>{tr!("git.graph.branch_tag")}</span><span ref={&mut g_refs} class="kg-grip"/></div>
-				<div class="kg-h kg-lanes"><span>{tr!("git.graph.graph")}</span><span ref={&mut g_lanes} class="kg-grip"/></div>
-				<div class="kg-h kg-msg"><span>{tr!("git.graph.commit_message")}</span><span ref={&mut g_msg} class="kg-grip"/></div>
-				<div class="kg-h kg-author"><span>{tr!("git.graph.author")}</span></div>
-				<div class="kg-h kg-date"><span>{tr!("git.graph.date")}</span></div>
-				<div class="kg-h kg-sha"><span>{tr!("git.graph.sha")}</span></div>
-			</div>
-		</div>
-	);
-	ui.on(scroller, EventKind::KeyDown, move |doc, ev| on_list_key(doc, id, ev));
-	for (grip, col) in [(g_refs, Col::Refs), (g_lanes, Col::Lanes), (g_msg, Col::Msg)] {
-		ui.on(grip, EventKind::PointerDown, move |doc, ev| {
-			grip_down(doc, id, root, ev, col);
-		});
-		ui.on(grip, EventKind::PointerMove, move |doc, ev| {
-			grip_move(doc, id, ev);
-		});
-		ui.on(grip, EventKind::PointerUp, move |doc, ev| {
-			grip_up(doc, id, ev);
-		});
-		ui.on(grip, EventKind::DblClick, move |doc, ev| {
+	// Prevent middle-mouse default scroll/paste on the graph container.
+	ui.on(root, EventKind::PointerDown, |_, ev| {
+		if ev.button == PointerButton::Auxiliary {
+			ev.prevent();
 			ev.stop();
-			crate::view::defer(doc, move |app| reset_col(app, col));
-		});
-	}
+		}
+	});
+	// Right-click anywhere on the graph header opens the column context menu.
+	ui.on(head, EventKind::PointerDown, move |doc, ev| {
+		if ev.button == PointerButton::Secondary
+			|| (ev.button == PointerButton::Primary && ev.mods.secondary)
+		{
+			ev.prevent();
+			ev.stop();
+			let (x, y) = (ev.x, ev.y);
+			crate::view::defer(doc, move |app| header_menu(app, id, x, y));
+		}
+	});
+	ui.on(scroller, EventKind::KeyDown, move |doc, ev| on_list_key(doc, id, ev));
 	ui.on(scroller, EventKind::Scroll, move |doc, _| {
 		let scroll = doc.node(scroller).scroll;
 		let x = doc.zoom_of(scroller).local(-scroll.x);
 		doc.style(track)
 			.set(P::Transform, Transform::translate_x(x));
 		doc.toggle_class(root, "scrolled", scroll.y > 1.0);
-		let end = doc.wanted_items(rows).end;
-		// Paging in renders itself.
-		crate::view::defer_tracked(doc, move |app| on_scroll(app, id, end));
+		let wanted = doc.wanted_items(rows);
+		let visible = doc.visible_items(rows);
+		// Paging in and diffstat loading render themselves.
+		crate::view::defer_tracked(doc, move |app| on_scroll(app, id, wanted, visible));
 	});
 	ui.style(root)
 		.var("--kg-phone-row", Length::Px(PHONE_ROW_H))
@@ -988,7 +1167,7 @@ fn mount_row(doc: &mut Document, id: u64, rows: NodeId, item: usize) -> NodeId {
 /// Fills row `root` with item `item` of `src` and applies its state classes
 /// unless it already shows them; returns the author whose picture it wants.
 fn fill_row(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) -> Option<String> {
-	if item >= src.wips.len() + src.snap.commits.len() {
+	if item >= src.total_items() {
 		return None;
 	}
 	let key = src.filled(item);
@@ -996,6 +1175,12 @@ fn fill_row(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) -> O
 	if doc.state::<Filled>(root) != Some(&key) {
 		avatar = fill(doc, src, root, item);
 		doc.set_state(root, key);
+		doc.set_state(root, StatsFilled(src.stats_version));
+	} else if src.show_changes
+		&& doc.state::<StatsFilled>(root) != Some(&StatsFilled(src.stats_version))
+	{
+		patch_changes_cell(doc, src, root, item);
+		doc.set_state(root, StatsFilled(src.stats_version));
 	}
 	apply_state(doc, root, src.state(item));
 	avatar
@@ -1020,7 +1205,30 @@ pub fn sync(app: &mut Tern, id: u64) {
 	sync_cols(app, id);
 	sync_model(app, id);
 	refresh(app, id);
+	sync_header(app, id);
 	reveal(app, id);
+	sync_author_popover(app, id);
+}
+
+/// Repaints every mounted row's `.kg-lanes` cell.
+fn repaint_lanes(app: &mut Tern, id: u64) {
+	let Some(g) = graph(&app.stage, id) else {
+		return;
+	};
+	let cells: Vec<NodeId> = g
+		.slots
+		.iter()
+		.filter_map(|slot| {
+			app.ui
+				.children(slot.root)
+				.iter()
+				.copied()
+				.find(|&c| app.ui.has_class(c, "kg-lanes"))
+		})
+		.collect();
+	for lanes in cells {
+		app.ui.mark_paint(lanes);
+	}
 }
 
 /// Follows the phone shell coming or going: the rows refill as the phone's
@@ -1035,11 +1243,10 @@ fn sync_phone(app: &mut Tern, id: u64) {
 	}
 	g.phone.set(on);
 	g.epoch += 1;
-	for slot in &g.slots {
-		if let Some(&lanes) = app.ui.children(slot.root).get(1) {
-			app.ui.mark_paint(lanes);
-		}
+	if on {
+		close_author_popover(app, id);
 	}
+	repaint_lanes(app, id);
 }
 
 /// Repaints git block `id`'s lanes after a theme switch.
@@ -1049,11 +1256,7 @@ pub fn theme_changed(app: &mut Tern, id: u64) {
 		return;
 	};
 	g.dark.set(dark);
-	for slot in &g.slots {
-		if let Some(&lanes) = app.ui.children(slot.root).get(1) {
-			app.ui.mark_paint(lanes);
-		}
-	}
+	repaint_lanes(app, id);
 }
 
 /// Puts keyboard focus on git block `id`'s commit list (its rows' keys
@@ -1100,32 +1303,86 @@ pub fn focus_search(app: &mut Tern, id: u64) {
 	}
 }
 
-/// The column widths the settings and git block `id`'s lane count ask
-/// for.
-fn cols(app: &Tern, id: u64) -> Cols {
-	let s = &app.session.settings.git;
-	let auto = auto_lanes(super::repo(app, id).map_or(1, |r| r.snap.layout.width.max(1)));
-	// The phone has no column heads to drag: its lanes size themselves, up
-	// to a share of the screen.
-	let lanes = if crate::view::phone::on(app) {
-		auto.min((app.ui.viewport.w * PHONE_LANES_SHARE / PHONE_LANES).max(LANES_MIN))
-	} else {
-		s.graph_column_width.map_or(auto, |w| w.max(LANES_MIN))
-	};
-	Cols {
-		refs: s.ref_column_width.max(REFS_MIN),
-		lanes,
-		clipped: lanes < auto,
-		msg: s.message_column_width.max(MSG_MIN),
-		author: s.show_commit_author,
-		date: s.show_commit_date,
-		sha: s.show_commit_sha,
-	}
+/// Unconstrained content width (px) needed for `lanes` lanes.
+fn lanes_content_width(lanes: u16) -> f32 {
+	(f32::from(lanes.max(1)) * LANE_W + 2.0 * LANE_PAD).max(GraphColumn::Graph.meta().min_width)
 }
 
-/// The lanes column width that fits `lanes` lanes.
+/// The lanes column width that fits `lanes` lanes automatically.
 fn auto_lanes(lanes: u16) -> f32 {
-	(f32::from(lanes) * LANE_W + 2.0 * LANE_PAD).clamp(LANES_MIN, AUTO_LANES_MAX)
+	lanes_content_width(lanes).min(AUTO_LANES_MAX)
+}
+
+/// The column widths, order and visibility that settings and git block `id`'s
+/// lane count ask for.
+fn cols(app: &Tern, id: u64) -> Cols {
+	let s = &app.session.settings.git;
+	let lane_count = super::repo(app, id).map_or(1, |r| r.snap.layout.width.max(1));
+	let content_w = lanes_content_width(lane_count);
+	let auto = auto_lanes(lane_count);
+	if crate::view::phone::on(app) {
+		// Phone keeps its fixed two-line layout untouched.
+		let lanes = auto.min((app.ui.viewport.w * PHONE_LANES_SHARE / PHONE_LANES).max(LANES_MIN));
+		let mut visible = vec![GraphColumn::Ref, GraphColumn::Graph, GraphColumn::Message];
+		let mut widths = vec![
+			s.ref_column_width.max(REFS_MIN),
+			lanes,
+			s.message_column_width
+				.unwrap_or_else(|| GraphColumn::Message.meta().default_width)
+				.max(MSG_MIN),
+		];
+		if s.column_visible(GraphColumn::Author) {
+			visible.push(GraphColumn::Author);
+			widths.push(AUTHOR_W);
+		}
+		if s.column_visible(GraphColumn::Datetime) {
+			visible.push(GraphColumn::Datetime);
+			widths.push(DATE_W);
+		}
+		if s.column_visible(GraphColumn::Sha) {
+			visible.push(GraphColumn::Sha);
+			widths.push(SHA_W);
+		}
+		return Cols {
+			visible,
+			widths,
+			graph_content_w: content_w,
+			clipped: lanes < content_w,
+			scrollbar_w: 0.0,
+			message_explicit: false,
+		};
+	}
+	let visible = s.visible_columns();
+	let n = visible.len();
+	let scrollbar_w = SCROLLBAR_RESERVE;
+	let widths: Vec<f32> = visible
+		.iter()
+		.enumerate()
+		.map(|(i, &col)| {
+			let is_last = i + 1 == n;
+			let min_w = col.effective_min_width(is_last, content_w, scrollbar_w);
+			let max_w = col.max_width(is_last, content_w);
+			let raw = match col {
+				GraphColumn::Graph => s.graph_column_width.unwrap_or(auto),
+				other => s
+					.column_width(other)
+					.unwrap_or_else(|| other.meta().default_width),
+			};
+			raw.clamp(min_w, max_w)
+		})
+		.collect();
+	let lanes_w = visible
+		.iter()
+		.position(|&c| c == GraphColumn::Graph)
+		.map_or(auto, |i| widths[i]);
+	Cols {
+		visible,
+		widths,
+		graph_content_w: content_w,
+		clipped: lanes_w < content_w,
+		scrollbar_w,
+		message_explicit: s.message_column_width.is_some(),
+	}
 }
 
 /// Applies git block `id`'s column widths and visibility as custom
@@ -1137,24 +1394,175 @@ fn sync_cols(app: &mut Tern, id: u64) {
 	};
 	let root = g.root;
 	let ui = &mut app.ui;
-	let old = ui.state::<Cols>(root).copied();
-	if old == Some(next) {
+	let old = ui.state::<Cols>(root).cloned();
+	if old.as_ref() == Some(&next) {
 		return;
 	}
 	ui.style(root)
-		.var("--kg-refs", Length::Px(next.refs))
-		.var("--kg-lanes", Length::Px(next.lanes))
-		.var("--kg-msg", Length::Px(next.msg))
+		.var("--kg-refs", Length::Px(next.width_of(GraphColumn::Ref)))
+		.var("--kg-lanes", Length::Px(next.width_of(GraphColumn::Graph)))
+		.var("--kg-msg", Length::Px(next.width_of(GraphColumn::Message)))
+		.var("--kg-author", Length::Px(next.width_of(GraphColumn::Author)))
+		.var("--kg-changes", Length::Px(next.width_of(GraphColumn::Changes)))
+		.var("--kg-date", Length::Px(next.width_of(GraphColumn::Datetime)))
+		.var("--kg-sha", Length::Px(next.width_of(GraphColumn::Sha)))
 		.var("--kg-min", Length::Px(next.total()));
-	ui.toggle_class(root, "no-author", !next.author);
-	ui.toggle_class(root, "no-date", !next.date);
-	ui.toggle_class(root, "no-sha", !next.sha);
+	ui.toggle_class(root, "no-author", !next.shows(GraphColumn::Author));
+	ui.toggle_class(root, "no-changes", !next.shows(GraphColumn::Changes));
+	ui.toggle_class(root, "no-date", !next.shows(GraphColumn::Datetime));
+	ui.toggle_class(root, "no-sha", !next.shows(GraphColumn::Sha));
 	ui.toggle_class(root, "clip", next.clipped);
+	let refill = old.as_ref().is_some_and(|c| {
+		c.visible != next.visible
+			|| (c.width_of(GraphColumn::Ref) - next.width_of(GraphColumn::Ref)).abs() > 0.5
+			|| (g.phone.get()
+				&& (c.width_of(GraphColumn::Graph) - next.width_of(GraphColumn::Graph)).abs() > 0.5)
+	});
 	ui.set_state(root, next);
-	if old.is_some_and(|c| c.refs != next.refs || (g.phone.get() && c.lanes != next.lanes)) {
-		// Chip overflow depends on the Branch/Tag width.
-		g.epoch += 1;
+	if refill {
+		if g.resize.is_some() {
+			g.resize_needs_refill = true;
+		} else {
+			g.epoch += 1;
+		}
 	}
+}
+
+/// Cached header inputs so `.kg-track` only re-patches when header state
+/// changes.
+#[derive(Clone, PartialEq)]
+struct HeaderState {
+	cols:                 Cols,
+	stats_loading:        bool,
+	author_filter_active: bool,
+	drag_col:             Option<GraphColumn>,
+	drop_target:          Option<(GraphColumn, bool)>,
+}
+
+/// Patches `.kg-track`'s column header cells in configured order with resize
+/// grips, drag-to-reorder listeners, icon collapse, filter and settings icons.
+fn sync_header(app: &mut Tern, id: u64) {
+	if crate::view::phone::on(app) {
+		return;
+	}
+	let Some(HistoryHandle { track, .. }) = history(app, id) else {
+		return;
+	};
+	let Some(g) = graph(&app.stage, id) else {
+		return;
+	};
+	let root = g.root;
+	let Some(cols) = app.ui.state::<Cols>(root).cloned() else {
+		return;
+	};
+	let (stats_loading, author_filter_active) =
+		super::repo(app, id).map_or((false, false), |r| (r.stats_loading, r.has_author_filter()));
+	let (drag_col, drop_target) = g
+		.col_drag
+		.filter(|d| d.active)
+		.map_or((None, None), |d| (Some(d.col), d.target));
+	let next = HeaderState { cols, stats_loading, author_filter_active, drag_col, drop_target };
+	app.ui
+		.memo::<HeaderState, _>(track, next.clone(), |doc, track_node| {
+			let n = next.cols.visible.len();
+			let items: Vec<_> = next
+				.cols
+				.visible
+				.iter()
+				.zip(&next.cols.widths)
+				.enumerate()
+				.map(|(idx, (&col, &w))| {
+					let is_last = idx + 1 == n;
+					let collapsed = col.should_collapse_header(
+						w,
+						is_last,
+						next.cols.graph_content_w,
+						next.cols.scrollbar_w,
+					);
+					let show_spin = col == GraphColumn::Changes && next.stats_loading;
+					let show_author_btn = col == GraphColumn::Author;
+					let has_acts = show_spin || show_author_btn;
+					(idx, col, is_last, collapsed, show_spin, show_author_btn, has_acts)
+				})
+				.collect();
+			ui!(patch doc, track_node =>
+				<div class="kg-track">
+					for (idx, col, is_last, collapsed, show_spin, show_author_btn, has_acts) in items, key = col {
+						<div class={format!("kg-h {}", col_class(col))}
+							class:collapsed={collapsed}
+							class:last={is_last}
+							class:dragging={next.drag_col == Some(col)}
+							class:drop-left={next.drop_target == Some((col, false))}
+							class:drop-right={next.drop_target == Some((col, true))}
+							title={collapsed.then(|| col_label(col))}
+							on:pointerdown={move |doc: &mut Document, ev: &mut Event| {
+								col_drag_down(doc, id, ev, col);
+							}}
+							on:pointermove={move |doc: &mut Document, ev: &mut Event| {
+								col_drag_move(doc, id, track_node, ev);
+							}}
+							on:pointerup={move |doc: &mut Document, ev: &mut Event| {
+								col_drag_up(doc, id, ev, false);
+							}}
+							on:pointercancel={move |doc: &mut Document, ev: &mut Event| {
+								col_drag_up(doc, id, ev, true);
+							}}
+							on:lostpointercapture={move |doc: &mut Document, ev: &mut Event| {
+								col_drag_up(doc, id, ev, true);
+							}}>
+							if !collapsed {
+								<span class="kg-hl">{col_label(col)}</span>
+							} else if !has_acts {
+								<span class="kg-h-ic" title={col_label(col)}><i:{col_icon(col)}/></span>
+							}
+							if has_acts {
+								<span class="kg-h-acts">
+									if show_spin {
+										<span class="kg-h-spin" title={tr!("git.graph.loading_changes")}/>
+									}
+									if show_author_btn {
+										<button class="icon-btn kg-h-btn"
+											class:active={next.author_filter_active}
+											title={tr!("git.graph.filter_by_author")}
+											aria-label={tr!("git.graph.filter_by_author")}
+											on:pointerdown={|_, ev: &mut Event| ev.stop()}
+											on:click={move |doc: &mut Document, ev: &mut Event| {
+												ev.stop();
+												let anchor = ev.current;
+												crate::view::defer(doc, move |app| {
+													toggle_author_popover(app, id, anchor);
+												});
+											}}><i:funnel/></button>
+									}
+								</span>
+							}
+							if !is_last {
+								<span class="kg-grip"
+									on:pointerdown={move |doc: &mut Document, ev: &mut Event| {
+										grip_down(doc, id, root, ev, col, idx);
+									}}
+									on:pointermove={move |doc: &mut Document, ev: &mut Event| {
+										grip_move(doc, id, ev);
+									}}
+									on:pointerup={move |doc: &mut Document, ev: &mut Event| {
+										grip_up(doc, id, ev);
+									}}
+									on:pointercancel={move |doc: &mut Document, ev: &mut Event| {
+										grip_up(doc, id, ev);
+									}}
+									on:lostpointercapture={move |doc: &mut Document, ev: &mut Event| {
+										grip_up(doc, id, ev);
+									}}
+									on:dblclick={move |doc: &mut Document, ev: &mut Event| {
+										ev.stop();
+										crate::view::defer(doc, move |app| reset_col(app, col));
+									}}/>
+							}
+						</div>
+					}
+				</div>
+			);
+		});
 }
 
 /// The working-tree rows of `snap` (main first, then linked worktrees).
@@ -1208,8 +1616,9 @@ fn wips(snap: &Snapshot, summary: &str) -> Vec<Wip> {
 	out
 }
 
-/// Rebuilds git block `id`'s model when the snapshot or the working-tree
-/// rows changed.
+/// Rebuilds git block `id`'s model when the snapshot, filter or working-tree
+/// rows changed (decoupled from `stats_version` so arriving diffstats never
+/// bump `epoch` or rebuild rows).
 fn sync_model(app: &mut Tern, id: u64) {
 	let _span = tracing::trace_span!("graph_model", id).entered();
 	let Some(repo) = super::repo(app, id) else {
@@ -1220,13 +1629,20 @@ fn sync_model(app: &mut Tern, id: u64) {
 		}
 		return;
 	};
-	let next_wips = wips(&repo.snap, &repo.composer.summary);
+	let filtered = repo.is_graph_filtered();
+	let next_visible = filtered.then(|| Rc::new(repo.visible_commits()));
+	let next_wips = if filtered {
+		Vec::new()
+	} else {
+		wips(&repo.snap, &repo.composer.summary)
+	};
 	let history = repo.history();
 	let Some(g) = graph_mut(&mut app.stage, id) else {
 		return;
 	};
 	let placed = g.model.as_ref().is_some_and(|m| {
 		m.history == history
+			&& m.visible == next_visible
 			&& m.wips.len() == next_wips.len()
 			&& m.wips.iter().zip(&next_wips).all(|(a, b)| a.placed_like(b))
 	});
@@ -1239,7 +1655,7 @@ fn sync_model(app: &mut Tern, id: u64) {
 		}
 		return;
 	}
-	g.model = Some(Model { history, wips: next_wips });
+	g.model = Some(Model { history, wips: next_wips, visible: next_visible });
 	g.epoch += 1;
 }
 
@@ -1248,7 +1664,8 @@ fn set_foot(doc: &mut Document, node: NodeId, foot: Foot) {
 	doc.style(node).set(P::Height, foot.height());
 	let is_skel = matches!(&foot, Foot::Skeleton);
 	let is_empty = matches!(&foot, Foot::Empty { .. });
-	let is_paging = matches!(&foot, Foot::Loading | Foot::More | Foot::End(_));
+	let is_paging =
+		matches!(&foot, Foot::FilteredEmpty { .. } | Foot::Loading | Foot::More | Foot::End(_));
 	let dirty = matches!(&foot, Foot::Empty { dirty: true });
 	let end_count = match &foot {
 		Foot::End(n) => Some(*n),
@@ -1290,6 +1707,14 @@ fn set_foot(doc: &mut Document, node: NodeId, foot: Foot) {
 							..Default::default()
 						}}/>
 				},
+				Foot::FilteredEmpty { has_more } => {
+					<div class="kg-note end">{tr!("git.graph.no_filtered_commits")}</div>
+					if *has_more {
+						<button class="btn sm kg-more" on:click={GraphAction::LoadMore}>
+							<i:download/>{tr!("git.graph.load_more_commits")}
+						</button>
+					}
+				},
 				Foot::Loading => {
 					<div class="kg-note"><span class="kg-spin"/>{tr!("git.graph.loading_older_commits")}</div>
 				},
@@ -1330,7 +1755,19 @@ fn reveal(app: &mut Tern, id: u64) {
 	let Some(g) = graph(&app.stage, id) else {
 		return;
 	};
-	let wips = g.model.as_ref().map_or_default(|m| m.wips.len());
+	let Some(model) = g.model.as_ref() else {
+		return;
+	};
+	let display_row = match &model.visible {
+		Some(visible) => {
+			let Some(pos) = visible.iter().position(|&idx| idx == row) else {
+				return;
+			};
+			pos
+		},
+		None => row,
+	};
+	let wips = model.wips.len();
 	let Some(HistoryHandle { scroller, rows, .. }) = history(app, id) else {
 		return;
 	};
@@ -1344,7 +1781,7 @@ fn reveal(app: &mut Tern, id: u64) {
 			let s = doc.node(scroller).scroll;
 			(s.x, s.y)
 		};
-		let y = z.local(doc.item_top(rows, wips + row));
+		let y = z.local(doc.item_top(rows, wips + display_row));
 		if let Some((to, smooth)) = reveal_target(y, z.local(top), height) {
 			let behavior = if smooth {
 				ScrollBehavior::Smooth
@@ -1356,17 +1793,27 @@ fn reveal(app: &mut Tern, id: u64) {
 	});
 }
 
-/// Pages in older history near the end of the rows the engine wants mounted.
-fn on_scroll(app: &mut Tern, id: u64, end: usize) {
+/// Pages in older history near the end of the rows the engine wants mounted,
+/// and requests async diffstats for visible commits when the `Changes` column
+/// is shown.
+fn on_scroll(
+	app: &mut Tern,
+	id: u64,
+	wanted: std::ops::Range<usize>,
+	visible: std::ops::Range<usize>,
+) {
+	request_visible_stats(app, id, visible);
 	let Some(g) = graph(&app.stage, id) else {
 		return;
 	};
-	let wips = g.model.as_ref().map_or_default(|m| m.wips.len());
+	let Some(model) = g.model.as_ref() else {
+		return;
+	};
 	let Some(repo) = super::repo(app, id) else {
 		return;
 	};
-	let total = wips + repo.snap.commits.len();
-	let near = end + PAGE_AHEAD >= total;
+	let total = model.wips.len() + model.commit_len(&repo.snap);
+	let near = wanted.end + PAGE_AHEAD >= total;
 	if near
 		&& app.session.settings.git.lazy_load_commits
 		&& repo.snap.has_more
@@ -1377,27 +1824,120 @@ fn on_scroll(app: &mut Tern, id: u64, end: usize) {
 	}
 }
 
+/// Requests diffstats asynchronously for commits in (and around) `range` when
+/// the `Changes` column is visible on desktop, quantized to aligned
+/// [`STATS_PAGE_ROWS`]-row pages so scrolling within a page or repeated renders
+/// do zero work.
+fn request_visible_stats(app: &mut Tern, id: u64, range: std::ops::Range<usize>) {
+	let show_changes = !crate::view::phone::on(app)
+		&& app
+			.session
+			.settings
+			.git
+			.column_visible(GraphColumn::Changes);
+	if !show_changes {
+		if let Some(g) = graph_mut(&mut app.stage, id) {
+			g.stats_page = None;
+		}
+		return;
+	}
+	let Some((page_key, ids, was_loading)) = (|| {
+		let g = graph(&app.stage, id)?;
+		let model = g.model.as_ref()?;
+		let repo = super::repo(app, id)?;
+		if repo.snap.commits.is_empty() {
+			return None;
+		}
+		let wips = model.wips.len();
+		let count = model.commit_len(&repo.snap);
+		let raw_start = range
+			.start
+			.saturating_sub(wips)
+			.saturating_sub(STATS_OVERSCAN)
+			.min(count);
+		let raw_end = range
+			.end
+			.saturating_sub(wips)
+			.saturating_add(STATS_OVERSCAN)
+			.min(count);
+		if raw_start >= raw_end {
+			return None;
+		}
+		let start = (raw_start / STATS_PAGE_ROWS) * STATS_PAGE_ROWS;
+		let end = raw_end
+			.div_ceil(STATS_PAGE_ROWS)
+			.saturating_mul(STATS_PAGE_ROWS)
+			.min(count);
+		let page_key = (repo.history(), g.epoch, repo.stats_evictions, true, start, end);
+		if g.stats_page == Some(page_key) {
+			return None;
+		}
+		// If we already scanned this exact page and only `stats_evictions`
+		// changed while batches are still draining, wait until in-flight
+		// batches settle before re-requesting evicted commits so we never
+		// self-evict active queue entries.
+		if repo.stats_loading
+			&& matches!(
+				g.stats_page,
+				Some((h, e, _, true, s, end_p))
+					if h == repo.history() && e == g.epoch && s == start && end_p == end
+			) {
+			return None;
+		}
+		let was_loading = repo.stats_loading;
+		let ids: Vec<String> = (start..end)
+			.filter_map(|row| model.commit_index(row))
+			.filter_map(|idx| repo.snap.commits.get(idx))
+			.filter(|c| repo.needs_commit_stats(&c.id))
+			.map(|c| c.id.clone())
+			.collect();
+		Some((page_key, ids, was_loading))
+	})() else {
+		return;
+	};
+	if let Some(g) = graph_mut(&mut app.stage, id) {
+		g.stats_page = Some(page_key);
+	}
+	if ids.is_empty() {
+		return;
+	}
+	super::with_repo(app, id, |repo, _| repo.request_commit_stats(ids));
+	if !was_loading && super::repo(app, id).is_some_and(|r| r.stats_loading) {
+		sync_header(app, id);
+	}
+}
+
 /// What every row fills itself from, published on the rows host by
 /// [`refresh`]: a row the list mounts while scrolling fills in the same
 /// document pass ([`mount_row`]), without waiting for the app.
 #[derive(Clone)]
 struct RowSource {
-	snap:        Rc<Snapshot>,
-	wips:        Rc<Vec<Wip>>,
+	history:           u64,
+	stats_version:     u64,
+	stats_evictions:   u64,
+	snap:              Rc<Snapshot>,
+	wips:              Rc<Vec<Wip>>,
+	/// When filtered, the visible indices into `snap.commits`.
+	visible:           Option<Rc<Vec<usize>>>,
+	/// Cached per-commit diffstats for the `Changes` column.
+	commit_stats:      Rc<RefCell<CommitStatsCache>>,
+	/// Tukey IQR bounds across loaded diffstats.
+	stats_constraints: RowStatsConstraints,
 	/// [`Graph::epoch`] and [`Graph::labels`] the rows fill at.
-	epoch:       u64,
-	labels:      u64,
+	epoch:             u64,
+	labels:            u64,
 	/// The phone's two-line rows.
-	phone:       bool,
-	show_author: bool,
-	origin:      Option<Origin>,
+	phone:             bool,
+	show_author:       bool,
+	show_changes:      bool,
+	origin:            Option<Origin>,
 	/// The graph's root (its [`Cols`]).
-	graph_root:  NodeId,
-	images:      super::avatar::Images,
+	graph_root:        NodeId,
+	images:            super::avatar::Images,
 	/// The lane painters' theme and row shape.
-	dark:        Rc<Cell<bool>>,
-	phone_rows:  Rc<Cell<bool>>,
-	marks:       Rc<RowMarks>,
+	dark:              Rc<Cell<bool>>,
+	phone_rows:        Rc<Cell<bool>>,
+	marks:             Rc<RowMarks>,
 }
 
 /// The selection, search and range picks the rows' state classes follow.
@@ -1435,13 +1975,28 @@ impl RowSource {
 			.as_ref()
 			.map_or_default(|s| (s.hits.clone(), s.hits.get(s.cur).copied()));
 		let phone = crate::view::phone::on(app);
+		let show_author = app.session.settings.git.column_visible(GraphColumn::Author) || phone;
+		let show_changes = !phone
+			&& app
+				.session
+				.settings
+				.git
+				.column_visible(GraphColumn::Changes);
+		let commit_stats = Rc::clone(&repo.commit_stats);
 		Some(Self {
+			history: repo.history(),
+			stats_version: repo.stats_version(),
+			stats_evictions: repo.stats_evictions,
 			snap: Rc::clone(&repo.snap),
 			wips: Rc::new(g.model.as_ref().map_or_default(|m| m.wips.clone())),
+			visible: g.model.as_ref().and_then(|m| m.visible.clone()),
+			commit_stats,
+			stats_constraints: repo.stats_constraints,
 			epoch: g.epoch,
 			labels: g.labels,
 			phone,
-			show_author: app.session.settings.git.show_commit_author || phone,
+			show_author,
+			show_changes,
 			origin: Origin::block(app, id),
 			graph_root: g.root,
 			images: app.git.avatars.images(),
@@ -1456,6 +2011,32 @@ impl RowSource {
 				picks: super::pages::picked(app, id),
 			}),
 		})
+	}
+
+	/// Number of commit rows currently displayed.
+	fn commit_len(&self) -> usize {
+		self
+			.visible
+			.as_ref()
+			.map_or(self.snap.commits.len(), |v| v.len())
+	}
+
+	/// Total virtualized item rows (working-tree rows + displayed commits).
+	fn total_items(&self) -> usize {
+		self.wips.len() + self.commit_len()
+	}
+
+	/// Maps a displayed commit row index to its index in `snap.commits`.
+	fn commit_index(&self, row: usize) -> Option<usize> {
+		match &self.visible {
+			Some(v) => v.get(row).copied(),
+			None => Some(row),
+		}
+	}
+
+	/// Whether the commit list is filtered (lanes flattened to column 0).
+	const fn filtered(&self) -> bool {
+		self.visible.is_some()
 	}
 
 	/// The content revision item `item` fills at; commit rows ignore
@@ -1490,20 +2071,25 @@ impl RowSource {
 			};
 		}
 		let row = item - wips;
+		let Some(commit_idx) = self.commit_index(row) else {
+			return RowState::default();
+		};
 		let commits = &self.snap.commits;
-		let id = commits.get(row).map_or_default(|c| c.id.as_str());
+		let id = commits.get(commit_idx).map_or_default(|c| c.id.as_str());
 		let at = m.picks.iter().position(|p| p == id);
 		let sel = m.ids.contains(id);
-		let selected = |at: Option<usize>| {
-			at.and_then(|at| commits.get(at))
+		let selected = |display_at: Option<usize>| {
+			display_at
+				.and_then(|r| self.commit_index(r))
+				.and_then(|idx| commits.get(idx))
 				.is_some_and(|c| m.ids.contains(c.id.as_str()))
 		};
 		RowState {
 			sel,
 			run: (sel && selected(row.checked_sub(1)), sel && selected(row.checked_add(1))),
 			anchor: sel && m.anchor.as_deref() == Some(id),
-			hit: m.hits.binary_search(&row).is_ok(),
-			cur: m.cur == Some(row),
+			hit: m.hits.binary_search(&commit_idx).is_ok(),
+			cur: m.cur == Some(commit_idx),
 			pick: at.map(|i| (i == 0, i + 1 == m.picks.len())),
 		}
 	}
@@ -1542,16 +2128,50 @@ fn refresh(app: &mut Tern, id: u64) {
 			.set_uniform_items(rows, stencil_ui::ItemSelection::Widget, 0, stride);
 		return;
 	};
-	let total = src.wips.len() + src.snap.commits.len();
+	let total = src.total_items();
 	app.ui.set_state(rows, src.clone());
 	app.ui
 		.set_uniform_items(rows, stencil_ui::ItemSelection::Widget, total, stride);
+	let stats_changed = graph_mut(&mut app.stage, id).is_some_and(|g| {
+		let changed = g.stats_version != src.stats_version;
+		g.stats_version = src.stats_version;
+		if !src.show_changes {
+			g.stats_page = None;
+		}
+		changed
+	});
+	let need_stats = src.show_changes
+		&& total > src.wips.len()
+		&& graph(&app.stage, id).is_some_and(|g| {
+			!matches!(
+				g.stats_page,
+				Some((h, e, ev, true, _, _))
+					if h == src.history && e == src.epoch && ev == src.stats_evictions
+			)
+		});
+	if need_stats {
+		let visible = app.ui.visible_items(rows);
+		let range = if visible.is_empty() {
+			0..total.min(src.wips.len() + STATS_INITIAL_WINDOW)
+		} else {
+			visible
+		};
+		request_visible_stats(app, id, range);
+	}
 	let Some(graph) = graph(&app.stage, id) else {
 		return;
 	};
 	for slot in &graph.slots {
 		if !app.ui.contains(slot.root) {
 			continue;
+		}
+		if stats_changed
+			&& src.show_changes
+			&& app.ui.state::<Filled>(slot.root) == Some(&src.filled(slot.item))
+			&& app.ui.state::<StatsFilled>(slot.root) != Some(&StatsFilled(src.stats_version))
+		{
+			patch_changes_cell(&mut app.ui, &src, slot.root, slot.item);
+			app.ui.set_state(slot.root, StatsFilled(src.stats_version));
 		}
 		if let Some(email) = fill_row(&mut app.ui, &src, slot.root, slot.item) {
 			app.git.avatars.request(&app.session.repos, &email);
@@ -1561,315 +2181,484 @@ fn refresh(app: &mut Tern, id: u64) {
 
 // -------------------------------------------------------------------- rows
 
+/// Patches only the `.kg-changes` cell of a mounted commit row in place when
+/// async diffstats arrive, without rebuilding the rest of the row or graph.
+fn patch_changes_cell(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) {
+	if !src.show_changes {
+		return;
+	}
+	let Some(row) = item.checked_sub(src.wips.len()) else {
+		return;
+	};
+	let Some(commit_idx) = src.commit_index(row) else {
+		return;
+	};
+	let Some(commit) = src.snap.commits.get(commit_idx) else {
+		return;
+	};
+	let Some(changes_cell) = doc
+		.children(root)
+		.iter()
+		.copied()
+		.find(|&c| doc.has_class(c, "kg-changes"))
+	else {
+		return;
+	};
+	let changes = src.commit_stats.borrow().get(&commit.id).map(|stat| {
+		let (added_pct, deleted_pct) =
+			changes_glass_bar_pcts(stat.additions, stat.deletions, src.stats_constraints);
+		ChangesFill {
+			files: format_files_count(stat.files),
+			added_text: (stat.additions > 0)
+				.then(|| format!("+{}", format_compact_delta(stat.additions))),
+			deleted_text: (stat.deletions > 0)
+				.then(|| format!("-{}", format_compact_delta(stat.deletions))),
+			added_pct,
+			deleted_pct,
+			title: tr!(
+				"git.graph.changes_summary",
+				files = stat.files,
+				additions = stat.additions,
+				deletions = stat.deletions
+			),
+		}
+	});
+	ui!(patch doc, changes_cell =>
+		<div class="kg-c kg-changes">
+			if let Some(ch) = &changes {
+				<span class="kg-ch-meta" class:has-delta={ch.added_text.is_some() || ch.deleted_text.is_some()}
+					title={ch.title.clone()}>
+					<span class="kg-ch-files">{ch.files.clone()}</span>
+					if ch.added_text.is_some() || ch.deleted_text.is_some() {
+						<span class="kg-ch-delta">
+							if let Some(add) = &ch.added_text {
+								<span class="kg-ch-dadd">{add.clone()}</span>
+							}
+							if let Some(del) = &ch.deleted_text {
+								<span class="kg-ch-ddel">{del.clone()}</span>
+							}
+						</span>
+					}
+				</span>
+				<span class="kg-ch-track"
+					class:empty={ch.added_pct == 0.0 && ch.deleted_pct == 0.0}
+					title={ch.title.clone()}>
+					if ch.added_pct > 0.0 {
+						<span class="kg-ch-add" style:width={Length::Percent(ch.added_pct)}/>
+					}
+					if ch.deleted_pct > 0.0 {
+						<span class="kg-ch-del" style:width={Length::Percent(ch.deleted_pct)}/>
+					}
+				</span>
+			} else {
+				<span class="kg-ch-pend"/>
+			}
+		</div>
+	);
+}
+
 /// Fills row `root` with item `item` of `src` (a working-tree row or a
 /// commit) and paints its lanes; returns the author whose picture it wants.
 fn fill(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) -> Option<String> {
 	let (snap, wips) = (&*src.snap, src.wips.as_slice());
-	let links = links(wips, item);
-	let on_phone = src.phone;
-	let (wip_fill, commit_fill, paint, row_title, local, want) = if let Some(wip) = wips.get(item) {
-		let paint = RowPaint {
-			segments: Vec::new(),
-			node:     Some(Node {
-				lane:  wip.lane,
-				color: wip.color,
-				kind:  NodeKind::Wip,
-				head:  false,
-				local: false,
-			}),
-			dashed:   links,
-			refs:     false,
-		};
-		let (row_title, fill) = match &wip.linked {
-			None => {
-				let label = if wip.name.is_empty() {
-					tr!("git.graph.working_tree").into_owned()
-				} else {
-					wip.name.clone()
-				};
-				(Some(tr!("git.graph.working_tree_click_to_review_and")), WipFill {
-					wip,
-					chip: None,
-					icon: None,
-					label,
-					linked_title: String::new(),
-				})
-			},
-			Some(path) => {
-				let chip = Chip {
-					kind:    ChipKind::of(wip.kind),
-					name:    wip.name.clone(),
-					remotes: Vec::new(),
-					head:    false,
-				};
-				let (icon, what) = (chip.icon(), noun(wip.kind));
-				let title = tr!(
-					"git.graph.value_click_to_review_and_commit",
-					value = stencil_i18n::Arg::display(&path.display()),
-					what = &what
-				);
-				(Some(std::borrow::Cow::Owned(title)), WipFill {
-					wip,
-					chip: Some(chip),
-					icon: Some(icon),
-					label: String::new(),
-					linked_title: tr!("git.graph.uncommitted_changes_in_value", value = &wip.name),
-				})
-			},
-		};
-		(Some(fill), None, paint, row_title, false, None)
+	let links = if src.filtered() {
+		Vec::new()
 	} else {
-		let Some(commit) = snap.commits.get(item - wips.len()) else {
-			return None;
-		};
-		let row = item - wips.len();
-		let layout = snap.layout.rows.get(row);
-		let (lane, color) = layout.map_or_default(|l| (l.lane, l.color));
-		let head = snap.head.oid() == Some(commit.id.as_str());
-		let avatar = layout.is_some_and(|l| l.avatar);
-		let kind = if avatar {
-			NodeKind::Avatar
-		} else if layout.is_some_and(|l| l.merge) {
-			NodeKind::Merge
-		} else {
-			NodeKind::Dot
-		};
-		let show_author = src.show_author;
-		let want = (avatar || show_author).then(|| commit.email.clone());
-		let images = src.images.clone();
-		let has_chips = !commit.refs.is_empty();
-		let cols = doc.state::<Cols>(src.graph_root).copied();
-		let avail = if on_phone {
-			let lanes = cols.map_or(LANES_MIN, |c| c.lanes) * PHONE_LANES;
-			doc.viewport.w - lanes - PHONE_META_W
-		} else {
-			cols.map_or(REFS_DEFAULT, |c| c.refs) - REFS_PAD
-		};
-		// Only the chips that can show, and the tooltip's names past them.
-		let scan = chip_scan(avail);
-		let mut all_chips: Vec<Chip> = in_chip_order(&commit.refs)
-			.take(scan + MORE_TITLE_NAMES)
-			.map(Chip::of)
-			.collect();
-		let widths: Vec<f32> = all_chips.iter().take(scan).map(Chip::width).collect();
-		let shown_n = if has_chips {
-			fit_chips(&widths, commit.refs.len(), avail, CHIP_GAP, MORE_W)
-		} else {
-			0
-		};
-		let hidden = all_chips.split_off(shown_n);
-		let hidden_len = commit.refs.len() - shown_n;
-		let more_title = more_title(&hidden, hidden_len);
-		let origin = src.origin.clone();
-		let repo_key = origin.as_ref().map(refdrag::repo_key);
-		let paint = RowPaint {
-			segments: layout.map_or_default(|l| l.segments.clone()),
-			node:     Some(Node { lane, color, kind, head, local: commit.local }),
-			dashed:   links,
-			refs:     has_chips,
-		};
-		let row_title = commit
-			.local
-			.then(|| tr!("git.graph.not_pushed_to_any_remote"));
-		let chips = all_chips
-			.iter()
-			.enumerate()
-			.map(|(ci, chip)| {
-				let badge = match chip.kind {
-					ChipKind::Local => !chip.remotes.is_empty(),
-					ChipKind::Remote => chip.remotes.len() > 1,
-					_ => false,
-				};
-				ChipCell {
-					ci,
-					chip: chip.clone(),
-					drag_target: chip.drag_target(),
-					origin: origin.clone(),
-					commit: commit.id.clone(),
-					menu: chip.clone(),
-					open: chip.clone(),
-					badge,
-				}
-			})
-			.collect();
-		let fill = CommitFill {
-			commit,
-			color,
-			has_chips,
-			chips,
-			hidden_len,
-			more_skip: shown_n,
-			more_title,
-			more_commit: commit.id.clone(),
-			repo_key,
-			avatar: avatar.then(|| {
-				let class = format!("kg-av l{color}{}", if head { " head" } else { "" });
-				(class, lane_x(lane) - AVATAR_R)
-			}),
-			show_author,
-			images,
-			date_short: fmt::short_date(commit.time, fmt::now()),
-			date_full: fmt::date(commit.time),
-			sha: short(&commit.id).to_owned(),
-		};
-		(None, Some(fill), paint, row_title, commit.local, want)
+		links(wips, item)
 	};
-	let mut lanes_cell = NodeId::default();
-	let mut subject_cell = NodeId::default();
-	let mut summary_cell = NodeId::default();
+	let on_phone = src.phone;
+	let cols = doc.state::<Cols>(src.graph_root).cloned();
+	let order: Vec<GraphColumn> = if on_phone {
+		vec![
+			GraphColumn::Ref,
+			GraphColumn::Graph,
+			GraphColumn::Message,
+			GraphColumn::Author,
+			GraphColumn::Datetime,
+			GraphColumn::Sha,
+		]
+	} else {
+		cols
+			.as_ref()
+			.map_or_else(|| DEFAULT_COLUMN_ORDER.to_vec(), |c| c.visible.clone())
+	};
+	let ref_left_of_graph = order
+		.windows(2)
+		.any(|w| w == [GraphColumn::Ref, GraphColumn::Graph]);
+	let (wip_fill, mut commit_fill, paint, row_title, local, want) =
+		if let Some(wip) = wips.get(item) {
+			let paint = RowPaint {
+				segments: Vec::new(),
+				node:     Some(Node {
+					lane:  wip.lane,
+					color: wip.color,
+					kind:  NodeKind::Wip,
+					head:  false,
+					local: false,
+				}),
+				dashed:   links,
+				refs:     false,
+			};
+			let (row_title, fill) = match &wip.linked {
+				None => {
+					let label = if wip.name.is_empty() {
+						tr!("git.graph.working_tree").into_owned()
+					} else {
+						wip.name.clone()
+					};
+					(Some(tr!("git.graph.working_tree_click_to_review_and")), WipFill {
+						wip,
+						chip: None,
+						icon: None,
+						label,
+						linked_title: String::new(),
+					})
+				},
+				Some(path) => {
+					let chip = Chip {
+						kind:    ChipKind::of(wip.kind),
+						name:    wip.name.clone(),
+						remotes: Vec::new(),
+						head:    false,
+					};
+					let (icon, what) = (chip.icon(), noun(wip.kind));
+					let title = tr!(
+						"git.graph.value_click_to_review_and_commit",
+						value = stencil_i18n::Arg::display(&path.display()),
+						what = &what
+					);
+					(Some(std::borrow::Cow::Owned(title)), WipFill {
+						wip,
+						chip: Some(chip),
+						icon: Some(icon),
+						label: String::new(),
+						linked_title: tr!("git.graph.uncommitted_changes_in_value", value = &wip.name),
+					})
+				},
+			};
+			(Some(fill), None, paint, row_title, false, None)
+		} else {
+			let row = item - wips.len();
+			let commit_idx = src.commit_index(row)?;
+			let commit = snap.commits.get(commit_idx)?;
+			let layout = snap.layout.rows.get(commit_idx);
+			let filtered = src.filtered();
+			let (raw_lane, color) = layout.map_or_default(|l| (l.lane, l.color));
+			let lane = if filtered { 0 } else { raw_lane };
+			let head = snap.head.oid() == Some(commit.id.as_str());
+			let avatar = layout.is_some_and(|l| l.avatar);
+			let kind = if avatar {
+				NodeKind::Avatar
+			} else if layout.is_some_and(|l| l.merge) {
+				NodeKind::Merge
+			} else {
+				NodeKind::Dot
+			};
+			let show_author = src.show_author;
+			let want = (avatar || show_author).then(|| commit.email.clone());
+			let images = src.images.clone();
+			let has_chips = !commit.refs.is_empty();
+			let avail = if on_phone {
+				let lanes = cols
+					.as_ref()
+					.map_or(LANES_MIN, |c| c.width_of(GraphColumn::Graph))
+					* PHONE_LANES;
+				doc.viewport.w - lanes - PHONE_META_W
+			} else {
+				cols
+					.as_ref()
+					.map_or(REFS_DEFAULT, |c| c.width_of(GraphColumn::Ref))
+					- REFS_PAD
+			};
+			// Only the chips that can show, and the tooltip's names past them.
+			let scan = chip_scan(avail);
+			let mut all_chips: Vec<Chip> = in_chip_order(&commit.refs)
+				.take(scan + MORE_TITLE_NAMES)
+				.map(Chip::of)
+				.collect();
+			let widths: Vec<f32> = all_chips.iter().take(scan).map(Chip::width).collect();
+			let shown_n = if has_chips {
+				fit_chips(&widths, commit.refs.len(), avail, CHIP_GAP, MORE_W)
+			} else {
+				0
+			};
+			let hidden = all_chips.split_off(shown_n);
+			let hidden_len = commit.refs.len() - shown_n;
+			let more_title = more_title(&hidden, hidden_len);
+			let origin = src.origin.clone();
+			let repo_key = origin.as_ref().map(refdrag::repo_key);
+			let segments = if filtered {
+				Vec::new()
+			} else {
+				layout.map_or_default(|l| l.segments.clone())
+			};
+			let paint = RowPaint {
+				segments,
+				node: Some(Node { lane, color, kind, head, local: commit.local }),
+				dashed: links,
+				refs: has_chips && ref_left_of_graph,
+			};
+			let row_title = commit
+				.local
+				.then(|| tr!("git.graph.not_pushed_to_any_remote"));
+			let chips = all_chips
+				.iter()
+				.enumerate()
+				.map(|(ci, chip)| {
+					let badge = match chip.kind {
+						ChipKind::Local => !chip.remotes.is_empty(),
+						ChipKind::Remote => chip.remotes.len() > 1,
+						_ => false,
+					};
+					ChipCell {
+						ci,
+						chip: chip.clone(),
+						drag_target: chip.drag_target(),
+						origin: origin.clone(),
+						commit: commit.id.clone(),
+						menu: chip.clone(),
+						open: chip.clone(),
+						badge,
+					}
+				})
+				.collect();
+			let fill = CommitFill {
+				commit,
+				color,
+				has_chips,
+				ref_left_of_graph,
+				chips,
+				hidden_len,
+				more_skip: shown_n,
+				more_title,
+				more_commit: commit.id.clone(),
+				repo_key,
+				avatar: avatar.then(|| {
+					let class = format!("kg-av l{color}{}", if head { " head" } else { "" });
+					(class, lane_x(lane) - AVATAR_R)
+				}),
+				show_author,
+				images,
+				date_short: fmt::short_date(commit.time, fmt::now()),
+				date_full: fmt::date(commit.time),
+				sha: short(&commit.id).to_owned(),
+			};
+			(None, Some(fill), paint, row_title, commit.local, want)
+		};
+	let mut subject_cell: Option<NodeId> = None;
+	let mut summary_cell: Option<NodeId> = None;
 	let commit = commit_fill.as_ref().map(|c| c.commit);
 	let wip_row = wip_fill.is_some();
+	let mut ref_chips = commit_fill.as_mut().map(|c| std::mem::take(&mut c.chips));
+	let mut more_info = commit_fill.as_mut().filter(|c| c.hidden_len > 0).map(|c| {
+		(
+			std::mem::take(&mut c.more_title),
+			std::mem::take(&mut c.more_commit),
+			c.more_skip,
+			c.hidden_len,
+		)
+	});
 	// One site for both kinds: a slot whose item turns from a working-tree
 	// row into a commit (or back) drops the other kind's cells.
 	ui!(patch doc, root =>
 		<div class="kg-row" class:wip={wip_row} class:local={local} title={row_title}>
-			if let Some(w) = wip_fill {
-				<div class="kg-c kg-refs">
-					if !on_phone && let Some(chip) = &w.chip {
-						<div class="kg-chips">
-							<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
-								class:head={chip.head} title={chip.title()}>
-								<i:{chip.icon()}/>
-								<span class="nm">{chip.name.clone()}</span>
-							</span>
-						</div>
-					}
-				</div>
-				<div ref={&mut lanes_cell} class="kg-c kg-lanes"/>
-				<div class="kg-c kg-msg">
-					if w.wip.linked.is_none() {
-						<span class="kg-wip-ic"><i:pen/></span>
-						<span class="kg-subj">{w.label}</span>
-						<span class="kg-counts">
-							if w.wip.conflicts > 0 {
-								<span class="cnt cf">{tr!("git.graph.count_plural_one_conflict_other_conflicts", count = w.wip.conflicts)}</span>
-							}
-							if w.wip.staged > 0 {
-								<span class="cnt st">{tr!("git.graph.value_staged", value = w.wip.staged)}</span>
-							}
-							if w.wip.unstaged > 0 {
-								<span class="cnt un">{tr!("git.graph.value_unstaged", value = w.wip.unstaged)}</span>
-							}
-						</span>
-					} else {
-						if let Some(icon) = w.icon {
-							<span class="kg-wip-ic wt"><i:{icon}/></span>
-						}
-						<span class="kg-subj">{w.linked_title}</span>
-						<span class="kg-counts">
-							if on_phone && let Some(chip) = &w.chip {
-								<div class="kg-chips">
-									<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
-										class:head={chip.head} title={chip.title()}>
-										<i:{chip.icon()}/>
-										<span class="nm">{chip.name.clone()}</span>
-									</span>
-								</div>
-							}
-							<span class="cnt wt">{tr!("git.graph.count_plural_one_change_other_changes", count = w.wip.staged)}</span>
-						</span>
-					}
-				</div>
-				<div class="kg-c kg-author"/>
-				<div class="kg-c kg-date" title={Option::<String>::None}/>
-				<div class="kg-c kg-sha"/>
-			} else if let Some(c) = commit_fill {
-				<div class="kg-c kg-refs">
-					if c.has_chips {
-						<div class="kg-chips">
-							for cell in c.chips, key = cell.ci {
-								<span class={format!("kg-chip {} l{}", cell.chip.class(), c.color)}
-									class:head={cell.chip.head} title={cell.chip.title()}
-									data-ref={cell.drag_target.as_ref().map(|t| t.name.clone())}
-									data-repo={cell.drag_target.as_ref().and(c.repo_key.clone())}
-									data-tag={cell.drag_target.as_ref().filter(|t| t.tag).map(|_| true)}
-									on:pointerdown={move |doc: &mut Document, ev: &mut Event| {
-										if ev.button == PointerButton::Secondary
-											|| (ev.button == PointerButton::Primary && ev.mods.secondary)
-										{
-											ev.prevent();
-											ev.stop();
-											doc.emit(ev.current, GraphAction::ChipMenu {
-												chip: cell.menu.clone(),
-												x:    ev.x,
-												y:    ev.y,
-											});
-										} else if let (Some(origin), Some(target)) = (&cell.origin, &cell.drag_target) {
-											refdrag::arm_doc(doc, ev, origin, target);
-										}
-									}}
-									on:click={move |doc: &mut Document, ev: &mut Event| {
-										ev.stop();
-										doc.emit(ev.current, GraphAction::ChipClick(cell.commit.clone()));
-									}}
-									on:dblclick={move |doc: &mut Document, ev: &mut Event| {
-										ev.stop();
-										doc.emit(ev.current, GraphAction::ChipOpen(cell.open.clone()));
-									}}>
-									<i:{cell.chip.icon()}/>
-									<span class="nm">{cell.chip.name.clone()}</span>
-									if cell.badge {
-										<span class="rb" class:count-only={cell.chip.kind == ChipKind::Remote}>
-											<i:globe/>
-											if cell.chip.remotes.len() > 1 {
-												<span class="n">{cell.chip.remotes.len()}</span>
-											}
+			if let Some(w) = &wip_fill {
+				for col in order.iter().copied(), key = col {
+					<div class={format!("kg-c {}", col_class(col))} title={Option::<String>::None}>
+						match col {
+							GraphColumn::Ref => {
+								if !on_phone && let Some(chip) = &w.chip {
+									<div class="kg-chips">
+										<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
+											class:head={chip.head} title={chip.title()}>
+											<i:{chip.icon()}/>
+											<span class="nm">{chip.name.clone()}</span>
 										</span>
+									</div>
+								}
+							},
+							GraphColumn::Message => {
+								if w.wip.linked.is_none() {
+									<span class="kg-wip-ic"><i:pen/></span>
+									<span class="kg-subj">{w.label.clone()}</span>
+									<span class="kg-counts">
+										if w.wip.conflicts > 0 {
+											<span class="cnt cf">{tr!("git.graph.count_plural_one_conflict_other_conflicts", count = w.wip.conflicts)}</span>
+										}
+										if w.wip.staged > 0 {
+											<span class="cnt st">{tr!("git.graph.value_staged", value = w.wip.staged)}</span>
+										}
+										if w.wip.unstaged > 0 {
+											<span class="cnt un">{tr!("git.graph.value_unstaged", value = w.wip.unstaged)}</span>
+										}
+									</span>
+								} else {
+									if let Some(icon) = w.icon {
+										<span class="kg-wip-ic wt"><i:{icon}/></span>
 									}
-								</span>
-							}
-							if c.hidden_len > 0 {
-								<span class="kg-chip more" title={c.more_title}
-									on:click={move |doc: &mut Document, ev: &mut Event| {
-										ev.stop();
-										doc.emit(ev.current, GraphAction::MoreMenu {
-											anchor: ev.current,
-											commit: c.more_commit.clone(),
-											skip:   c.more_skip,
-										});
-									}}>{format!("+{}", c.hidden_len)}</span>
-							}
-						</div>
-						<span class={format!("kg-link l{}", c.color)}/>
-					}
-				</div>
-				<div ref={&mut lanes_cell} class="kg-c kg-lanes">
-					if let Some((class, left)) = c.avatar {
-						<AuthorAvatar name={c.commit.author.clone()} email={c.commit.email.clone()}
-							class={class} style:left={left} images={c.images.clone()}/>
-					}
-				</div>
-				<div class="kg-c kg-msg">
-					<span class={format!("kg-bar l{}", c.color)}/>
-					<span ref={&mut subject_cell} class="kg-subj"/>
-					if !c.commit.summary.is_empty() {
-						<span ref={&mut summary_cell} class="kg-sum"/>
-					}
-				</div>
-				<div class="kg-c kg-author">
-					if c.show_author {
-						<AuthorAvatar name={c.commit.author.clone()} email={c.commit.email.clone()}
-							class="sm" images={c.images.clone()}/>
-						<span class="nm">{c.commit.author.clone()}</span>
-					}
-				</div>
-				<div class="kg-c kg-date" title={c.date_full}>{c.date_short}</div>
-				<div class="kg-c kg-sha">{c.sha}</div>
+									<span class="kg-subj">{w.linked_title.clone()}</span>
+									<span class="kg-counts">
+										if on_phone && let Some(chip) = &w.chip {
+											<div class="kg-chips">
+												<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
+													class:head={chip.head} title={chip.title()}>
+													<i:{chip.icon()}/>
+													<span class="nm">{chip.name.clone()}</span>
+												</span>
+											</div>
+										}
+										<span class="cnt wt">{tr!("git.graph.count_plural_one_change_other_changes", count = w.wip.staged)}</span>
+									</span>
+								}
+							},
+							GraphColumn::Graph
+							| GraphColumn::Author
+							| GraphColumn::Changes
+							| GraphColumn::Datetime
+							| GraphColumn::Sha => {},
+						}
+					</div>
+				}
+			} else if let Some(c) = &commit_fill {
+				for col in order.iter().copied(), key = col {
+					<div class={format!("kg-c {}", col_class(col))}
+						title={(col == GraphColumn::Datetime).then(|| c.date_full.clone())}>
+						match col {
+							GraphColumn::Ref => {
+								if c.has_chips {
+									<div class="kg-chips">
+										if let Some(chips) = ref_chips.take() {
+											for cell in chips, key = cell.ci {
+												<span class={format!("kg-chip {} l{}", cell.chip.class(), c.color)}
+													class:head={cell.chip.head} title={cell.chip.title()}
+													data-ref={cell.drag_target.as_ref().map(|t| t.name.clone())}
+													data-repo={cell.drag_target.as_ref().and_then(|_| c.repo_key.clone())}
+													data-tag={cell.drag_target.as_ref().filter(|t| t.tag).map(|_| true)}
+													on:pointerdown={move |doc: &mut Document, ev: &mut Event| {
+														if ev.button == PointerButton::Secondary
+															|| (ev.button == PointerButton::Primary && ev.mods.secondary)
+														{
+															ev.prevent();
+															ev.stop();
+															doc.emit(ev.current, GraphAction::ChipMenu {
+																chip: cell.menu.clone(),
+																x:    ev.x,
+																y:    ev.y,
+															});
+														} else if let (Some(origin), Some(target)) = (&cell.origin, &cell.drag_target) {
+															refdrag::arm_doc(doc, ev, origin, target);
+														}
+													}}
+													on:click={move |doc: &mut Document, ev: &mut Event| {
+														ev.stop();
+														doc.emit(ev.current, GraphAction::ChipClick(cell.commit.clone()));
+													}}
+													on:dblclick={move |doc: &mut Document, ev: &mut Event| {
+														ev.stop();
+														doc.emit(ev.current, GraphAction::ChipOpen(cell.open.clone()));
+													}}>
+													<i:{cell.chip.icon()}/>
+													<span class="nm">{cell.chip.name.clone()}</span>
+													if cell.badge {
+														<span class="rb" class:count-only={cell.chip.kind == ChipKind::Remote}>
+															<i:globe/>
+															if cell.chip.remotes.len() > 1 {
+																<span class="n">{cell.chip.remotes.len()}</span>
+															}
+														</span>
+													}
+												</span>
+											}
+										}
+										if let Some((more_title, more_commit, more_skip, hidden_len)) =
+											more_info.take()
+										{
+											<span class="kg-chip more" title={more_title}
+												on:click={move |doc: &mut Document, ev: &mut Event| {
+													ev.stop();
+													doc.emit(ev.current, GraphAction::MoreMenu {
+														anchor: ev.current,
+														commit: more_commit.clone(),
+														skip:   more_skip,
+													});
+												}}>{format!("+{hidden_len}")}</span>
+										}
+									</div>
+									if c.ref_left_of_graph {
+										<span class={format!("kg-link l{}", c.color)}/>
+									}
+								}
+							},
+							GraphColumn::Graph => {
+								if let Some((class, left)) = &c.avatar {
+									<AuthorAvatar name={c.commit.author.clone()} email={c.commit.email.clone()}
+										class={class.clone()} style:left={*left} images={c.images.clone()}/>
+								}
+							},
+							GraphColumn::Message => {
+								<span class={format!("kg-bar l{}", c.color)}/>
+								<span ref={&mut subject_cell} class="kg-subj"/>
+								if !c.commit.summary.is_empty() {
+									<span ref={&mut summary_cell} class="kg-sum"/>
+								}
+							},
+							GraphColumn::Author => {
+								if c.show_author {
+									<AuthorAvatar name={c.commit.author.clone()} email={c.commit.email.clone()}
+										class="sm" images={c.images.clone()}/>
+									<span class="nm">{c.commit.author.clone()}</span>
+								}
+							},
+							GraphColumn::Changes => {},
+							GraphColumn::Datetime => {
+								{c.date_short.clone()}
+							},
+							GraphColumn::Sha => {
+								{c.sha.clone()}
+							},
+						}
+					</div>
+				}
 			}
 		</div>
 	);
 	if let Some(commit) = commit {
-		code::set_text(doc, subject_cell, &commit.subject);
-		if !commit.summary.is_empty() {
+		if let Some(subject_cell) = subject_cell {
+			code::set_text(doc, subject_cell, &commit.subject);
+		}
+		if !commit.summary.is_empty()
+			&& let Some(summary_cell) = summary_cell
+		{
 			code::set_text(doc, summary_cell, &commit.summary);
 		}
+		if src.show_changes {
+			patch_changes_cell(doc, src, root, item);
+		}
 	}
-	doc.set_painted(lanes_cell, Lanes {
-		paint,
-		dark: Rc::clone(&src.dark),
-		phone: Rc::clone(&src.phone_rows),
-	});
+	if let Some(lanes_cell) = doc
+		.children(root)
+		.iter()
+		.copied()
+		.find(|&n| doc.has_class(n, "kg-lanes"))
+	{
+		doc.set_painted(lanes_cell, Lanes {
+			paint,
+			dark: Rc::clone(&src.dark),
+			phone: Rc::clone(&src.phone_rows),
+		});
+	}
 	want
+}
+
+/// Rendered `Changes` cell data for a commit row (monochrome glass bar at
+/// rest, tinted add/del bar and compact delta readout on hover or selection).
+struct ChangesFill {
+	files:        String,
+	added_text:   Option<String>,
+	deleted_text: Option<String>,
+	added_pct:    f32,
+	deleted_pct:  f32,
+	title:        String,
 }
 
 /// A working-tree row's content ([`fill`]).
@@ -1898,23 +2687,24 @@ struct ChipCell {
 
 /// A commit row's content ([`fill`]).
 struct CommitFill<'a> {
-	commit:      &'a stencil_git::model::Commit,
-	color:       u8,
-	has_chips:   bool,
-	chips:       Vec<ChipCell>,
+	commit:            &'a stencil_git::model::Commit,
+	color:             u8,
+	has_chips:         bool,
+	ref_left_of_graph: bool,
+	chips:             Vec<ChipCell>,
 	/// Refs past the shown chips.
-	hidden_len:  usize,
+	hidden_len:        usize,
 	/// Shown chips (the `+N` menu lists the refs past them).
-	more_skip:   usize,
-	more_title:  String,
-	more_commit: String,
-	repo_key:    Option<String>,
-	avatar:      Option<(String, f32)>,
-	show_author: bool,
-	images:      super::avatar::Images,
-	date_short:  String,
-	date_full:   String,
-	sha:         String,
+	more_skip:         usize,
+	more_title:        String,
+	more_commit:       String,
+	repo_key:          Option<String>,
+	avatar:            Option<(String, f32)>,
+	show_author:       bool,
+	images:            super::avatar::Images,
+	date_short:        String,
+	date_full:         String,
+	sha:               String,
 }
 
 /// The dashed working-tree connectors crossing item row `item`.
@@ -2198,10 +2988,11 @@ fn target(app: &Tern, id: u64, item: usize) -> Option<Target> {
 	if let Some(wip) = model.wips.get(item) {
 		return Some(Target::Wip(wip.linked.clone()));
 	}
+	let commit_idx = model.commit_index(item - model.wips.len())?;
 	super::repo(app, id)?
 		.snap
 		.commits
-		.get(item - model.wips.len())
+		.get(commit_idx)
 		.map(|c| Target::Commit(c.id.clone()))
 }
 
@@ -2246,18 +3037,102 @@ fn close_search(app: &mut Tern, id: u64) {
 
 // ----------------------------------------------------------------- columns
 
+/// Builds the graph header context / settings gear menu items.
+fn header_menu_items(app: &Tern) -> Vec<MenuItem> {
+	let s = &app.session.settings.git;
+	let visible_count = s.visible_columns().len();
+	let mut items = Vec::with_capacity(DEFAULT_COLUMN_ORDER.len() + 6);
+	items.push(MenuItem::section(tr!("git.graph.columns")));
+	for col in DEFAULT_COLUMN_ORDER {
+		let on = s.column_visible(col);
+		let only_one = visible_count <= 1 && on;
+		items.push(
+			MenuItem::new(col_label(col))
+				.checked(on)
+				.disabled(only_one)
+				.on_click(move |doc| {
+					crate::view::defer(doc, move |app| {
+						let cur = app.session.settings.git.column_visible(col);
+						app.session.settings.git.set_column_visible(col, !cur);
+						app.session.save_settings();
+						app.render();
+					});
+				}),
+		);
+	}
+	items.push(MenuItem::separator());
+	items.push(MenuItem::new(tr!("git.graph.reset_column_widths")).on_click(|doc| {
+		crate::view::defer(doc, |app| {
+			app.session.settings.git.reset_column_widths();
+			app.session.save_settings();
+			app.render();
+		});
+	}));
+	items.push(MenuItem::new(tr!("git.graph.reset_column_order")).on_click(|doc| {
+		crate::view::defer(doc, |app| {
+			app.session.settings.git.reset_column_order();
+			app.session.save_settings();
+			app.render();
+		});
+	}));
+	items.push(MenuItem::separator());
+	items.push(
+		MenuItem::new(tr!("git.graph.git_preferences"))
+			.lead(Icon::Gear)
+			.on_click(|doc| {
+				crate::view::defer(doc, |app| {
+					crate::view::prefs::open(app, Some(crate::view::prefs::Page::Git));
+				});
+			}),
+	);
+	items
+}
+
+/// Opens the graph header right-click context menu at viewport `(x, y)`.
+fn header_menu(app: &mut Tern, id: u64, x: f32, y: f32) {
+	close_author_popover(app, id);
+	let items = header_menu_items(app);
+	let _ = menus::open_at(app, x, y, items);
+}
+
+/// Opens (or toggles) the graph header settings menu below `anchor`.
+fn header_menu_below(app: &mut Tern, id: u64, anchor: NodeId) {
+	close_author_popover(app, id);
+	let items = header_menu_items(app);
+	menus::toggle_below(app, anchor, items);
+}
+
 /// Starts dragging a column grip of git block `id`.
-fn grip_down(doc: &mut Document, id: u64, root: NodeId, ev: &mut Event, col: Col) {
+fn grip_down(
+	doc: &mut Document,
+	id: u64,
+	root: NodeId,
+	ev: &mut Event,
+	col: GraphColumn,
+	idx: usize,
+) {
 	if ev.button != PointerButton::Primary {
 		return;
 	}
-	// The rendered width: the message may be narrower than its setting.
 	let Some(cell) = doc.parent(ev.current) else {
+		return;
+	};
+	let Some(track) = doc.parent(cell) else {
 		return;
 	};
 	// Widths are px at the graph's zoom; the pointer moves in window px.
 	let z = doc.zoom_of(cell);
-	let w0 = z.local(doc.rect_now(cell).raw().w).round();
+	let initial: Vec<f32> = doc
+		.children(track)
+		.iter()
+		.map(|&child| z.local(doc.rect_now(child).raw().w).round())
+		.collect();
+	let visible = doc
+		.state::<Cols>(root)
+		.map_or_default(|c| c.visible.clone());
+	if visible.len() != initial.len() || idx + 1 >= visible.len() {
+		return;
+	}
 	let x0 = ev.x;
 	let grip = ev.current;
 	doc.set_pointer_capture(grip);
@@ -2266,13 +3141,18 @@ fn grip_down(doc: &mut Document, id: u64, root: NodeId, ev: &mut Event, col: Col
 	ev.prevent();
 	ev.stop();
 	crate::view::defer(doc, move |app| {
+		let s = &app.session.settings.git;
+		let graph_was_auto = s.graph_column_width.is_none();
+		let message_was_auto = s.message_column_width.is_none();
 		if let Some(g) = graph_mut(&mut app.stage, id) {
-			g.resize = Some(Resize { col, x0, w0, z });
+			g.resize =
+				Some(Resize { col, idx, visible, initial, graph_was_auto, message_was_auto, x0, z });
 		}
 	});
 }
 
-/// Resizes the column under git block `id`'s held grip.
+/// Resizes the column under git block `id`'s held grip with `Graph`
+/// `contentWidth` cap.
 fn grip_move(doc: &mut Document, id: u64, ev: &Event) {
 	if !doc.has_class(ev.current, "dragging")
 		|| doc.input().pressed() != Some(PointerButton::Primary)
@@ -2281,18 +3161,42 @@ fn grip_move(doc: &mut Document, id: u64, ev: &Event) {
 	}
 	let x = ev.x;
 	crate::view::defer(doc, move |app| {
-		let Some(r) = graph(&app.stage, id).and_then(|g| g.resize) else {
+		let Some(r) = graph(&app.stage, id).and_then(|g| g.resize.clone()) else {
 			return;
 		};
-		let w = (r.w0 + r.z.local(x - r.x0)).round();
+		let lane_count = super::repo(app, id).map_or(1, |repo| repo.snap.layout.width.max(1));
+		let content_w = lanes_content_width(lane_count);
+		let desired = (r.initial[r.idx] + r.z.local(x - r.x0)).round();
+		let widths = redistribute_resize(&r.visible, &r.initial, r.idx, desired, content_w);
 		let s = &mut app.session.settings.git;
-		match r.col {
-			Col::Refs => s.ref_column_width = w.max(REFS_MIN),
-			Col::Lanes => s.graph_column_width = Some(w.max(LANES_MIN)),
-			Col::Msg => s.message_column_width = w.max(MSG_MIN),
+		for ((&col, &w), &orig) in r.visible.iter().zip(&widths).zip(&r.initial) {
+			let rounded = w.round();
+			if col == GraphColumn::Graph
+				&& r.col != GraphColumn::Graph
+				&& r.graph_was_auto
+				&& (rounded - orig).abs() < 0.5
+			{
+				if s.graph_column_width.is_some() {
+					s.set_column_width(col, None);
+				}
+				continue;
+			}
+			if col == GraphColumn::Message && r.col != GraphColumn::Message && r.message_was_auto {
+				if s.message_column_width.is_some() {
+					s.set_column_width(col, None);
+				}
+				continue;
+			}
+			let current = s.column_width(col);
+			if current.is_some_and(|cur| (rounded - cur).abs() < 0.5)
+				|| (current.is_none() && (rounded - orig).abs() < 0.5)
+			{
+				continue;
+			}
+			s.set_column_width(col, Some(rounded));
 		}
 		sync_cols(app, id);
-		refresh(app, id);
+		sync_header(app, id);
 	});
 }
 
@@ -2301,31 +3205,358 @@ fn grip_move(doc: &mut Document, id: u64, ev: &Event) {
 fn grip_up(doc: &mut Document, id: u64, ev: &Event) {
 	let grip = ev.current;
 	crate::view::defer(doc, move |app| {
+		if app.ui.contains(grip) {
+			app.ui.remove_class(grip, "dragging");
+		}
 		let Some(g) = graph_mut(&mut app.stage, id) else {
 			return;
 		};
-		if g.resize.take().is_none() {
+		let root = g.root;
+		let active = g.resize.take().is_some();
+		let needs_refill = std::mem::take(&mut g.resize_needs_refill);
+		if needs_refill {
+			g.epoch += 1;
+		}
+		app.ui.remove_class(root, "resizing");
+		if !active {
 			return;
 		}
-		let root = g.root;
-		app.ui.remove_class(grip, "dragging");
-		app.ui.remove_class(root, "resizing");
 		app.session.save_settings();
 		app.render();
 	});
 }
 
-/// Double-click on a grip: back to the default width (lanes: fit), in
-/// every graph.
-fn reset_col(app: &mut Tern, col: Col) {
-	let s = &mut app.session.settings.git;
-	match col {
-		Col::Refs => s.ref_column_width = REFS_DEFAULT,
-		Col::Lanes => s.graph_column_width = None,
-		Col::Msg => s.message_column_width = MSG_DEFAULT,
-	}
+/// Double-click on a grip: back to the default width (`Graph` and `Message`:
+/// auto-fit), in every graph.
+fn reset_col(app: &mut Tern, col: GraphColumn) {
+	app.session.settings.git.set_column_width(col, None);
 	app.session.save_settings();
 	app.render();
+}
+
+/// Begins a potential horizontal drag-to-reorder on column header `col`.
+fn col_drag_down(doc: &mut Document, id: u64, ev: &mut Event, col: GraphColumn) {
+	if ev.button != PointerButton::Primary || ev.mods.secondary {
+		return;
+	}
+	if doc.closest(ev.target, ".kg-grip,button").is_some() {
+		return;
+	}
+	let x0 = ev.x;
+	doc.set_pointer_capture(ev.current);
+	ev.prevent();
+	crate::view::defer(doc, move |app| {
+		if let Some(g) = graph_mut(&mut app.stage, id) {
+			g.col_drag = Some(ColDrag { col, x0, active: false, target: None });
+		}
+	});
+}
+
+/// Updates the active column-header drag insertion indicator (`.drop-left` /
+/// `.drop-right`).
+fn col_drag_move(doc: &mut Document, id: u64, track: NodeId, ev: &Event) {
+	if doc.input().pressed() != Some(PointerButton::Primary) {
+		return;
+	}
+	let x = ev.x;
+	let boxes: Vec<(f32, f32)> = doc
+		.children(track)
+		.iter()
+		.map(|&child| {
+			let r = doc.rect_now(child).raw();
+			(r.x, r.x + r.w)
+		})
+		.collect();
+	crate::view::defer(doc, move |app| {
+		let Some(g) = graph_mut(&mut app.stage, id) else {
+			return;
+		};
+		let Some(drag) = &mut g.col_drag else {
+			return;
+		};
+		let mut activated = false;
+		if !drag.active {
+			if (x - drag.x0).abs() < COL_DRAG_THRESHOLD {
+				return;
+			}
+			drag.active = true;
+			activated = true;
+			app.ui.add_class(g.root, "col-dragging");
+		}
+		let visible = app
+			.ui
+			.state::<Cols>(g.root)
+			.map_or_default(|c| c.visible.clone());
+		let mut next_target = None;
+		if visible.len() == boxes.len() && !visible.is_empty() {
+			let mut hovered = None;
+			for (i, &(left, right)) in boxes.iter().enumerate() {
+				if x >= left && x <= right {
+					hovered = Some((i, left, right));
+					break;
+				}
+			}
+			let (idx, left, right) = hovered.unwrap_or_else(|| {
+				if x < boxes[0].0 {
+					(0, boxes[0].0, boxes[0].1)
+				} else {
+					let last = boxes.len() - 1;
+					(last, boxes[last].0, boxes[last].1)
+				}
+			});
+			let dest = visible[idx];
+			if dest != drag.col {
+				let mid = f32::midpoint(left, right);
+				next_target = Some((dest, x >= mid));
+			}
+		}
+		let changed = drag.target != next_target;
+		drag.target = next_target;
+		if activated || changed {
+			sync_header(app, id);
+		}
+	});
+}
+
+/// Finishes or cancels a column-header drag-to-reorder and persists the new
+/// order when dropped on another column.
+fn col_drag_up(doc: &mut Document, id: u64, _ev: &Event, cancelled: bool) {
+	crate::view::defer(doc, move |app| {
+		let Some(g) = graph_mut(&mut app.stage, id) else {
+			return;
+		};
+		let Some(drag) = g.col_drag.take() else {
+			return;
+		};
+		let root = g.root;
+		app.ui.remove_class(root, "col-dragging");
+		if !cancelled
+			&& drag.active
+			&& let Some((target, after)) = drag.target
+		{
+			let next =
+				reorder_columns(&app.session.settings.git.graph_columns_order, drag.col, target, after);
+			app.session.settings.git.graph_columns_order = next;
+			app.session.save_settings();
+			app.render();
+		} else {
+			sync_header(app, id);
+		}
+	});
+}
+
+// ---------------------------------------------------------- author popover
+
+/// Closes git block `id`'s Author filter popover if open.
+pub fn close_author_popover(app: &mut Tern, id: u64) -> bool {
+	let Some(pop) = graph_mut(&mut app.stage, id).and_then(|g| g.author_pop.take()) else {
+		return false;
+	};
+	if app.ui.contains(pop.layer) {
+		app.ui.hide_top_layer(pop.layer);
+		app.ui.remove(pop.layer);
+		return true;
+	}
+	false
+}
+
+/// Opens or closes the searchable multi-select Author filter popover anchored
+/// to the Author column header's filter button `anchor`.
+fn toggle_author_popover(app: &mut Tern, id: u64, anchor: NodeId) {
+	crate::view::menus::close(app);
+	super::peek::close(app);
+	if close_author_popover(app, id) {
+		return;
+	}
+	let body = app.ui.body();
+	let layer = app.ui.create(Tag::Div);
+	app.ui.append(body, layer);
+	app.ui
+		.attach_component_sheets(layer, "tn-git-author-pop", &[super::GRAPH]);
+	app.ui.on_layer_dismiss(layer, move |doc| {
+		crate::view::defer(doc, move |app| {
+			close_author_popover(app, id);
+		});
+	});
+	if let Some(g) = graph_mut(&mut app.stage, id) {
+		g.author_pop = Some(AuthorPop {
+			layer,
+			anchor,
+			input: NodeId::default(),
+			query: String::new(),
+			row_count: None,
+		});
+	}
+	sync_author_popover(app, id);
+	let input = graph(&app.stage, id)
+		.and_then(|g| g.author_pop.as_ref())
+		.map(|p| p.input);
+	app.ui.after_layout(layer, move |doc| {
+		place_author_popover(doc, layer, anchor);
+		if let Some(input) = input
+			&& doc.contains(input)
+		{
+			stencil_kit::focus::focus(doc, input);
+		}
+	});
+}
+
+/// Positions the Author filter popover under `anchor` (flipping above when
+/// needed), clamped inside the viewport.
+fn place_author_popover(doc: &mut Document, pop: NodeId, anchor: NodeId) {
+	if !doc.contains(pop) || !doc.contains(anchor) {
+		return;
+	}
+	let a = doc.rect_now(anchor).raw();
+	let size = doc.box_size(pop);
+	let (w, h) = (size.w, size.h);
+	let (vw, vh) = (doc.viewport.w, doc.viewport.h);
+	let left = (a.x + a.w - w).min(vw - w - POP_EDGE).max(POP_EDGE);
+	let below = a.y + a.h + POP_GAP;
+	let top = if below + h > vh - POP_EDGE {
+		(a.y - POP_GAP - h).max(POP_EDGE)
+	} else {
+		below
+	};
+	let z = doc.zoom_of(pop);
+	doc.style(pop)
+		.set(P::Left, z.local(left))
+		.set(P::Top, z.local(top));
+}
+
+/// Refreshes the open Author filter popover's filtered author list and clear
+/// state.
+fn sync_author_popover(app: &mut Tern, id: u64) {
+	let Some(pop) = graph(&app.stage, id).and_then(|g| g.author_pop.clone()) else {
+		return;
+	};
+	if !app.ui.contains(pop.layer) {
+		if let Some(g) = graph_mut(&mut app.stage, id) {
+			g.author_pop = None;
+		}
+		return;
+	}
+	if crate::view::phone::on(app) || !app.ui.contains(pop.anchor) {
+		close_author_popover(app, id);
+		return;
+	}
+	let Some(repo) = super::repo(app, id) else {
+		close_author_popover(app, id);
+		return;
+	};
+	let needle = pop.query.trim().to_lowercase();
+	let authors: Vec<_> = unique_authors(&repo.snap.commits)
+		.into_iter()
+		.filter(|a| {
+			needle.is_empty()
+				|| a.name.to_lowercase().contains(&needle)
+				|| a.email.to_lowercase().contains(&needle)
+		})
+		.collect();
+	for a in &authors {
+		if !a.email.is_empty() {
+			app.git.avatars.request(&app.session.repos, &a.email);
+		}
+	}
+	let selected = repo.author_filter.clone();
+	let has_filter = !selected.is_empty();
+	let images = app.git.avatars.images();
+	let layer = pop.layer;
+	let rows: Vec<_> = authors
+		.into_iter()
+		.map(|a| {
+			let on = selected.contains(&a.key);
+			let label = if a.name.is_empty() {
+				a.email.clone()
+			} else {
+				a.name.clone()
+			};
+			(a, label, on)
+		})
+		.collect();
+	let row_count = rows.len();
+	let mut input = NodeId::default();
+	ui!(patch &mut app.ui, layer =>
+		<layer class="pop kg-af-pop" role="dialog" tier={LayerTier::Popover} dismiss={Some(pop.anchor)}
+			aria-label={tr!("git.graph.filter_by_author")}>
+			<div class="kg-af-head">
+				<input ref={&mut input} class="kg-af-in"
+					placeholder={tr!("git.graph.filter_authors")}
+					autocomplete="off" spellcheck="false"
+					on:input={move |doc: &mut Document, ev: &mut Event| {
+						let q = doc.input_value(ev.current).to_owned();
+						crate::view::defer(doc, move |app| {
+							if let Some(p) = graph_mut(&mut app.stage, id).and_then(|g| g.author_pop.as_mut()) {
+								p.query = q;
+							}
+							sync_author_popover(app, id);
+						});
+					}}
+					on:keydown={move |doc: &mut Document, ev: &mut Event| {
+						if ev.key == Some(Key::Escape) {
+							ev.prevent();
+							ev.stop();
+							crate::view::defer(doc, move |app| {
+								close_author_popover(app, id);
+								focus(app, id);
+							});
+						}
+					}}/>
+				<button class="btn sm kg-af-clear" disabled={!has_filter}
+					on:click={move |doc: &mut Document, ev: &mut Event| {
+						ev.stop();
+						crate::view::defer(doc, move |app| {
+							super::with_repo(app, id, |repo, _| repo.clear_author_filter());
+							app.render();
+						});
+					}}>{tr!("git.graph.clear_filter")}</button>
+			</div>
+			<div class="kg-af-list">
+				if rows.is_empty() {
+					<div class="kg-af-empty">{tr!("git.graph.no_matching_authors")}</div>
+				} else {
+					for (entry, label, on) in rows, key = entry.key.clone() {
+						<div class="kg-af-row" class:on={on}
+							role="menuitemcheckbox" aria-checked={on.to_string()}
+							on:click={move |doc: &mut Document, ev: &mut Event| {
+								ev.stop();
+								let key = entry.key.clone();
+								crate::view::defer(doc, move |app| {
+									super::with_repo(app, id, |repo, _| repo.toggle_author_filter(&key));
+									app.render();
+								});
+							}}>
+							<span class="kg-af-chk">
+								if on {
+									<i:check/>
+								}
+							</span>
+							<AuthorAvatar name={entry.name.clone()} email={entry.email.clone()}
+								class="sm" images={images.clone()}/>
+							<span class="kg-af-who">
+								<span class="nm">{label}</span>
+								if !entry.email.is_empty() {
+									<span class="em">{entry.email.clone()}</span>
+								}
+							</span>
+							<span class="kg-af-cnt">{entry.count}</span>
+						</div>
+					}
+				}
+			</div>
+		</layer>
+	);
+	let count_changed = pop.row_count.is_some_and(|prev| prev != row_count);
+	if let Some(p) = graph_mut(&mut app.stage, id).and_then(|g| g.author_pop.as_mut()) {
+		p.input = input;
+		p.row_count = Some(row_count);
+	}
+	if count_changed {
+		let anchor = pop.anchor;
+		app.ui.after_layout(layer, move |doc| {
+			place_author_popover(doc, layer, anchor);
+		});
+	}
 }
 
 // ------------------------------------------------------------------ lanes
@@ -2875,5 +4106,32 @@ mod tests {
 		assert_eq!(lane_color(0, false), Rgba::from_u32(0x3d_6fff));
 		assert_eq!(lane_color(0, true), Rgba::from_u32(0x5b_8dff));
 		assert_eq!(lane_color(12, false), lane_color(2, false));
+	}
+
+	#[test]
+	fn cols_total_auto_fit_vs_explicit_message_has_no_dead_zone_or_cliff() {
+		let visible = vec![
+			GraphColumn::Ref,
+			GraphColumn::Graph,
+			GraphColumn::Message,
+			GraphColumn::Datetime,
+			GraphColumn::Sha,
+		];
+		let mk = |msg_w: f32, explicit: bool| Cols {
+			visible:          visible.clone(),
+			widths:           vec![180.0, 60.0, msg_w, 96.0, 78.0],
+			graph_content_w:  60.0,
+			clipped:          false,
+			scrollbar_w:      SCROLLBAR_RESERVE,
+			message_explicit: explicit,
+		};
+		// Auto-fit Message contributes min_width (50px), not 420px.
+		let fixed_sum = 180.0 + 60.0 + 96.0 + 78.0;
+		assert_eq!(mk(420.0, false).total(), fixed_sum + 50.0);
+		// Explicit Message counts its exact width at every value (1:1 from 187px
+		// across 420px upward — zero dead zone, zero cliff).
+		for w in [120.0, 187.0, 250.0, 420.0, 421.0, 600.0] {
+			assert_eq!(mk(w, true).total(), fixed_sum + w);
+		}
 	}
 }

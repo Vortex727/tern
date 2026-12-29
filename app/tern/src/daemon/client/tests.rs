@@ -1667,6 +1667,71 @@ fn a_daemon_too_old_to_read_previews_gets_none_and_the_preview_falls_back() {
 	assert!(engine.drain().is_empty(), "the daemon answers it");
 }
 
+/// Below [`super::super::wire::GIT_COMMIT_STATS_LEVEL`] a commit-stats read
+/// (which such a daemon drops unanswered) is refused cleanly here without
+/// sending anything, without leaving `RepoSession::stats_loading` stuck
+/// `true`, and without replaying on reconnect; from it on it goes out.
+#[test]
+fn a_daemon_too_old_to_read_commit_stats_refuses_cleanly_without_replay() {
+	use std::path::PathBuf;
+
+	use stencil_git::{
+		notes::Notes,
+		repo::{Quiet, RepoSession},
+		repos::Place,
+	};
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_COMMIT_STATS_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let mut session = RepoSession::with_engine(Place::local(PathBuf::from("/srv/x")), engine);
+	sent.lock().clear();
+
+	let ids = vec![String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")];
+	session.request_commit_stats(ids.clone());
+	assert!(session.stats_loading);
+	assert!(git_sent(&sent).is_empty(), "nothing goes out to an older daemon");
+
+	let mut notes = Notes::default();
+	session.poll(&mut notes, Quiet::default());
+	assert!(!session.stats_loading, "refusal clears stats_loading");
+	assert!(notes.take_fresh().is_empty(), "refusal does not spam toast notes");
+	session.request_commit_stats(ids.clone());
+	assert!(!session.stats_loading, "unsupported daemon skips further requests");
+	assert!(git_sent(&sent).is_empty());
+
+	// Reconnecting must not replay the refused commit-stats read.
+	shared.end_pending("gone");
+	sent.lock().clear();
+	shared.reconnected();
+	assert!(
+		!git_sent(&sent)
+			.iter()
+			.any(|r| matches!(r, GitRequest::Job { job: Job::CommitStats { .. }, .. })),
+		"refused commit stats must not replay on reconnect: {:?}",
+		git_sent(&sent)
+	);
+
+	// Upgrading the daemon allows commit-stats requests after reload.
+	shared.welcomed(0, super::super::wire::GIT_COMMIT_STATS_LEVEL, None);
+	sent.lock().clear();
+	session.reload();
+	session.request_commit_stats(ids.clone());
+	assert!(session.stats_loading);
+	assert!(
+		git_sent(&sent).iter().any(|r| matches!(
+			r,
+			GitRequest::Job { job: Job::CommitStats { ids: asked }, .. } if *asked == ids
+		)),
+		"{:?}",
+		git_sent(&sent)
+	);
+}
+
 /// Avatar asks go out once each, are asked again after a reconnect
 /// until their picture arrived, and a create in flight fails when the
 /// link drops (it is never asked again).

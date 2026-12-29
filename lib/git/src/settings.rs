@@ -13,6 +13,7 @@ use stencil_settings::settings;
 use crate::{
 	Encoding, GitConfig, Identity, Ssh,
 	ai::Ai,
+	graph::{DEFAULT_COLUMN_ORDER, GraphColumn, normalize_column_order},
 	model::{PullMode, Whitespace},
 };
 
@@ -105,15 +106,31 @@ pub struct GitSettings {
 	// Layout and restored view state.
 	/// Refs tab sections folded by a click on their title, by kind key
 	/// (`tags`, `remotes`, …).
-	pub sidebar_folded:       Vec<String>,
+	pub sidebar_folded:        Vec<String>,
+	/// Left-to-right order of the seven graph columns.
+	pub graph_columns_order:   Vec<GraphColumn> = DEFAULT_COLUMN_ORDER.to_vec(),
+	/// Explicitly visible graph columns; `None` derives visibility from the
+	/// legacy `show_commit_*` toggles plus `Ref`, `Graph` and `Message`
+	/// (`Changes` defaults to hidden).
+	pub graph_columns_visible: Option<Vec<GraphColumn>>,
 	/// Graph branch/tag column width, px.
-	pub ref_column_width:     f32 = 180.0,
+	pub ref_column_width:      f32 = 180.0,
 	/// Graph lanes column width, px; `None` sizes it to the lane count.
-	pub graph_column_width:   Option<f32>,
-	/// Graph message column width, px.
-	pub message_column_width: f32 = 420.0,
+	pub graph_column_width:    Option<f32>,
+	/// Graph message column width, px; `None` auto-fits (flex-shrinks down to
+	/// its minimum width).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub message_column_width:  Option<f32>,
+	/// Graph author column width, px.
+	pub author_column_width:   f32 = 150.0,
+	/// Graph changes column width, px.
+	pub changes_column_width:  f32 = 140.0,
+	/// Graph date column width, px.
+	pub date_column_width:     f32 = 96.0,
+	/// Graph SHA column width, px.
+	pub sha_column_width:      f32 = 78.0,
 	/// Commit inspector width, px.
-	pub inspector_width:      f32 = 360.0,
+	pub inspector_width:       f32 = 360.0,
 	/// Side-by-side diff (else unified).
 	pub diff_split:           bool,
 	/// Show the whole file instead of the diff hunks.
@@ -195,6 +212,112 @@ impl GitSettings {
 	/// [`MIN_INITIAL_COMMITS`] is raised to it).
 	pub fn commit_limit(&self) -> usize {
 		self.initial_commits.max(MIN_INITIAL_COMMITS)
+	}
+
+	/// Normalized left-to-right order containing every [`GraphColumn`] once.
+	pub fn column_order(&self) -> Vec<GraphColumn> {
+		normalize_column_order(&self.graph_columns_order)
+	}
+
+	/// Whether `col` is currently visible in the commit graph.
+	pub fn column_visible(&self, col: GraphColumn) -> bool {
+		if let Some(visible) = &self.graph_columns_visible {
+			return visible.contains(&col);
+		}
+		match col {
+			GraphColumn::Ref | GraphColumn::Graph | GraphColumn::Message => true,
+			GraphColumn::Changes => false,
+			GraphColumn::Author => self.show_commit_author,
+			GraphColumn::Datetime => self.show_commit_date,
+			GraphColumn::Sha => self.show_commit_sha,
+		}
+	}
+
+	/// Visible graph columns in configured display order (always non-empty;
+	/// falls back to `[GraphColumn::Message]` if every column was hidden).
+	pub fn visible_columns(&self) -> Vec<GraphColumn> {
+		let visible: Vec<GraphColumn> = self
+			.column_order()
+			.into_iter()
+			.filter(|&col| self.column_visible(col))
+			.collect();
+		if visible.is_empty() {
+			vec![GraphColumn::Message]
+		} else {
+			visible
+		}
+	}
+
+	/// Shows or hides `col` (refuses to hide the last remaining visible column)
+	/// and keeps the legacy `show_commit_*` flags synchronized.
+	pub fn set_column_visible(&mut self, col: GraphColumn, show: bool) {
+		let mut visible = self.visible_columns();
+		if show {
+			if !visible.contains(&col) {
+				visible.push(col);
+			}
+		} else if visible.len() > 1 {
+			visible.retain(|&c| c != col);
+		}
+		self.graph_columns_visible = Some(visible);
+		match col {
+			GraphColumn::Author => self.show_commit_author = self.column_visible(GraphColumn::Author),
+			GraphColumn::Datetime => {
+				self.show_commit_date = self.column_visible(GraphColumn::Datetime);
+			},
+			GraphColumn::Sha => self.show_commit_sha = self.column_visible(GraphColumn::Sha),
+			_ => {},
+		}
+	}
+
+	/// Persisted width of `col` (`None` when `Graph` or `Message` auto-fits).
+	pub const fn column_width(&self, col: GraphColumn) -> Option<f32> {
+		match col {
+			GraphColumn::Ref => Some(self.ref_column_width),
+			GraphColumn::Graph => self.graph_column_width,
+			GraphColumn::Message => self.message_column_width,
+			GraphColumn::Author => Some(self.author_column_width),
+			GraphColumn::Changes => Some(self.changes_column_width),
+			GraphColumn::Datetime => Some(self.date_column_width),
+			GraphColumn::Sha => Some(self.sha_column_width),
+		}
+	}
+
+	/// Updates the persisted width of `col`.
+	pub fn set_column_width(&mut self, col: GraphColumn, width: Option<f32>) {
+		let default = col.meta().default_width;
+		match col {
+			GraphColumn::Ref => self.ref_column_width = width.unwrap_or(default),
+			GraphColumn::Graph => self.graph_column_width = width,
+			GraphColumn::Message => self.message_column_width = width,
+			GraphColumn::Author => self.author_column_width = width.unwrap_or(default),
+			GraphColumn::Changes => self.changes_column_width = width.unwrap_or(default),
+			GraphColumn::Datetime => self.date_column_width = width.unwrap_or(default),
+			GraphColumn::Sha => self.sha_column_width = width.unwrap_or(default),
+		}
+	}
+
+	/// Resets every graph column width to its default.
+	pub fn reset_column_widths(&mut self) {
+		let d = Self::default();
+		self.ref_column_width = d.ref_column_width;
+		self.graph_column_width = d.graph_column_width;
+		self.message_column_width = d.message_column_width;
+		self.author_column_width = d.author_column_width;
+		self.changes_column_width = d.changes_column_width;
+		self.date_column_width = d.date_column_width;
+		self.sha_column_width = d.sha_column_width;
+	}
+
+	/// Resets graph column order to its default without changing widths.
+	pub fn reset_column_order(&mut self) {
+		self.graph_columns_order = DEFAULT_COLUMN_ORDER.to_vec();
+	}
+
+	/// Resets graph column order and widths to their defaults.
+	pub fn reset_column_order_and_widths(&mut self) {
+		self.reset_column_order();
+		self.reset_column_widths();
 	}
 }
 
@@ -285,5 +408,46 @@ mod tests {
 		settings.profile = Some(String::from("work"));
 		settings.profiles[0].identity.email.clear();
 		assert_eq!(settings.identity(), None);
+	}
+
+	#[test]
+	fn reset_column_order_preserves_custom_column_widths() {
+		let mut settings = GitSettings::default();
+		settings.graph_columns_order.reverse();
+		settings.ref_column_width = 240.0;
+		settings.sha_column_width = 110.0;
+		settings.reset_column_order();
+		assert_eq!(settings.graph_columns_order, DEFAULT_COLUMN_ORDER);
+		assert_eq!(settings.ref_column_width, 240.0);
+		assert_eq!(settings.sha_column_width, 110.0);
+	}
+
+	#[test]
+	fn message_column_width_serde_backward_compatible() {
+		let defaults = GitSettings::default();
+		assert_eq!(defaults.message_column_width, None);
+		assert_eq!(defaults.column_width(GraphColumn::Message), None);
+		assert!(!defaults.column_visible(GraphColumn::Changes));
+		let serialized_default = serde_json::to_string(&defaults).unwrap();
+		assert!(!serialized_default.contains("message_column_width"));
+
+		let from_numeric: GitSettings =
+			serde_json::from_str(r#"{"message_column_width": 540}"#).unwrap();
+		assert_eq!(from_numeric.message_column_width, Some(540.0));
+
+		let from_null: GitSettings =
+			serde_json::from_str(r#"{"message_column_width": null}"#).unwrap();
+		assert_eq!(from_null.message_column_width, None);
+
+		let from_missing: GitSettings = serde_json::from_str("{}").unwrap();
+		assert_eq!(from_missing.message_column_width, None);
+
+		let mut settings = defaults;
+		settings.set_column_width(GraphColumn::Message, Some(260.0));
+		assert_eq!(settings.column_width(GraphColumn::Message), Some(260.0));
+		let json = serde_json::to_string(&settings).unwrap();
+		assert_eq!(serde_json::from_str::<GitSettings>(&json).unwrap(), settings);
+		settings.set_column_width(GraphColumn::Message, None);
+		assert_eq!(settings.message_column_width, None);
 	}
 }

@@ -207,6 +207,11 @@ pub(super) fn discrete(git: &GitSettings) -> GitSettings {
 		ref_column_width: d.ref_column_width,
 		graph_column_width: d.graph_column_width,
 		message_column_width: d.message_column_width,
+		author_column_width: d.author_column_width,
+		changes_column_width: d.changes_column_width,
+		date_column_width: d.date_column_width,
+		sha_column_width: d.sha_column_width,
+		graph_columns_order: d.graph_columns_order,
 		inspector_width: d.inspector_width,
 		..git.clone()
 	}
@@ -335,8 +340,14 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.author"),
 		&stencil_i18n::tr!("prefs.git.avatar_and_name_of_each_commit_s"),
-		|s| s.git.show_commit_author,
-		|s, v| s.git.show_commit_author = v,
+		|s| {
+			s.git
+				.column_visible(stencil_git::graph::GraphColumn::Author)
+		},
+		|s, v| {
+			s.git
+				.set_column_visible(stencil_git::graph::GraphColumn::Author, v);
+		},
 	);
 	switch(
 		doc,
@@ -345,8 +356,14 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.date"),
 		&stencil_i18n::tr!("prefs.git.when_each_commit_was_made"),
-		|s| s.git.show_commit_date,
-		|s, v| s.git.show_commit_date = v,
+		|s| {
+			s.git
+				.column_visible(stencil_git::graph::GraphColumn::Datetime)
+		},
+		|s, v| {
+			s.git
+				.set_column_visible(stencil_git::graph::GraphColumn::Datetime, v);
+		},
 	);
 	switch(
 		doc,
@@ -355,8 +372,11 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.sha"),
 		&stencil_i18n::tr!("prefs.git.the_abbreviated_commit_id"),
-		|s| s.git.show_commit_sha,
-		|s, v| s.git.show_commit_sha = v,
+		|s| s.git.column_visible(stencil_git::graph::GraphColumn::Sha),
+		|s, v| {
+			s.git
+				.set_column_visible(stencil_git::graph::GraphColumn::Sha, v);
+		},
 	);
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.diffs"));
@@ -418,9 +438,7 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 			super::with_model(doc, prefs, |m| {
 				let d = GitSettings::default();
 				let s = &mut m.settings.git;
-				s.ref_column_width = d.ref_column_width;
-				s.graph_column_width = d.graph_column_width;
-				s.message_column_width = d.message_column_width;
+				s.reset_column_order_and_widths();
 				s.inspector_width = d.inspector_width;
 			});
 			save_with::<TernPrefsModel>(doc, prefs, At::Client);

@@ -332,6 +332,7 @@
 		/* ---------- History: the graph as two-line rows, the lanes a gutter */
 		.gb.gp {
 			.kg-head,
+			.kg-filter-btn,
 			.kg-bar,
 			.kg-link,
 			.kg-sum,

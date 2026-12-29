@@ -326,6 +326,7 @@ mod tests {
 			Job::Configure(GitConfig::default()),
 			Job::StageUnits { tracked: vec!["a.rs".into()], untracked: vec!["n.txt".into()] },
 			Job::Blob { spec: "HEAD:models/a.glb".into() },
+			Job::CommitStats { ids: vec!["a".into(), "b".into()] },
 		];
 		for job in jobs {
 			assert_eq!(round(&job), job);
@@ -453,6 +454,11 @@ mod tests {
 			Event::Blob { spec: "HEAD:x".into(), blob: Blob::TooLarge { size: 9 } },
 			Event::Blob { spec: "HEAD:x".into(), blob: Blob::LfsMissing { oid: "e".into(), size: 9 } },
 			Event::Blob { spec: "HEAD:x".into(), blob: Blob::Failed("boom".into()) },
+			Event::CommitStats(vec![("a".into(), crate::graph::CommitStat {
+				files:     2,
+				additions: 5,
+				deletions: 1,
+			})]),
 		];
 		for event in events {
 			assert_eq!(round(&event), event);

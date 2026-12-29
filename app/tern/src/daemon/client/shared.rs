@@ -1546,6 +1546,11 @@ impl Shared {
 		self.level() >= wire::GIT_REVIEW_LEVEL
 	}
 
+	/// Whether the daemon reads per-commit diffstats for git sessions.
+	pub(in crate::daemon) fn runs_git_commit_stats(&self) -> bool {
+		self.level() >= wire::GIT_COMMIT_STATS_LEVEL
+	}
+
 	/// Whether the daemon names checkouts' github.com repositories.
 	pub(in crate::daemon) fn names_github_repos(&self) -> bool {
 		self.level() >= wire::GITHUB_REPO_LEVEL

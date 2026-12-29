@@ -113,6 +113,11 @@ impl GitTrack {
 				let what = std::borrow::Cow::Borrowed("review");
 				Some(Event::Failed { what, error })
 			},
+			Job::CommitStats { .. } if !runs(Shared::runs_git_commit_stats) => {
+				let error = git_too_old(&self.host, "read commit diffstats there");
+				let what = std::borrow::Cow::Borrowed("commit stats");
+				Some(Event::Failed { what, error })
+			},
 			_ => None,
 		}
 	}

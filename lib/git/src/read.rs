@@ -52,11 +52,11 @@ use crate::{
 	GitError, Repo,
 	asset::MAX_FILE_BYTES,
 	diff::is_binary,
-	graph,
+	graph::{self, CommitStat},
 	model::{
-		Branch, Change, Commit, CommitDetail, Conflict, FileChange, Head, Operation, OperationKind,
-		RangeDetail, RefKind, RefLabel, Remote, RepoPrefs, ReviewDetail, ReviewSource, Scope,
-		Snapshot, Stash, Submodule, SubmoduleState, Tag, Working, WorkingFile, Worktree,
+		Branch, Change, Commit, CommitDetail, Conflict, FileChange, Head, Oid, Operation,
+		OperationKind, RangeDetail, RefKind, RefLabel, Remote, RepoPrefs, ReviewDetail, ReviewSource,
+		Scope, Snapshot, Stash, Submodule, SubmoduleState, Tag, Working, WorkingFile, Worktree,
 		WorktreeKind,
 	},
 	ovnfs,
@@ -273,6 +273,118 @@ pub fn commit_detail(repo: &Repo, id: &str, tree: bool) -> Result<CommitDetail, 
 		tree,
 		conflicts,
 	})
+}
+
+/// Validates a commit id before passing it to `git diff-tree` or `git log
+/// --stdin` so option-like or multiline entries cannot inject arguments.
+fn is_valid_commit_id(id: &str) -> bool {
+	!id.is_empty() && !id.starts_with('-') && !id.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0'))
+}
+
+/// Per-commit diffstats (`files`, `additions`, `deletions`) for a batch of
+/// commit ids, measured against each commit's first parent (the empty tree for
+/// a root commit).
+pub fn commit_stats(repo: &Repo, ids: &[String]) -> Result<Vec<(Oid, CommitStat)>, GitError> {
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	for id in ids {
+		if !is_valid_commit_id(id) {
+			return Err(GitError::Invalid(tr!("error.no-commit", id = id)));
+		}
+	}
+	if crate::builtin::selected(&repo.config.program) {
+		let mut out = Vec::with_capacity(ids.len());
+		for id in ids {
+			let raw = repo.git(&[
+				"diff-tree",
+				"-r",
+				"-z",
+				"--root",
+				"--no-commit-id",
+				"--numstat",
+				"--end-of-options",
+				id,
+			])?;
+			out.push((id.clone(), parse_numstat_z(&raw)));
+		}
+		return Ok(out);
+	}
+	let mut stdin = String::with_capacity(ids.len() * 41);
+	for id in ids {
+		stdin.push_str(id);
+		stdin.push('\n');
+	}
+	let bytes = repo.git_bytes(
+		&[
+			"log",
+			"--no-walk=unsorted",
+			"--stdin",
+			"-m",
+			"--first-parent",
+			"--numstat",
+			"-z",
+			"--no-show-signature",
+			"--format=%x1e%H%x00",
+		],
+		Some(stdin.as_bytes()),
+	)?;
+	let text = String::from_utf8_lossy_owned(bytes);
+	Ok(parse_commit_stats_z(&text))
+}
+
+/// Parses `git log --no-walk --numstat -z --format=%x1e%H%x00` output into
+/// `(oid, CommitStat)` pairs.
+fn parse_commit_stats_z(out: &str) -> Vec<(Oid, CommitStat)> {
+	let mut result = Vec::new();
+	for record in out.split('\x1e') {
+		if record.is_empty() {
+			continue;
+		}
+		let mut tokens = record.split('\0');
+		let Some(id) = tokens.next().map(str::trim).filter(|s| !s.is_empty()) else {
+			continue;
+		};
+		let stat = parse_numstat_tokens(&mut tokens);
+		result.push((id.to_owned(), stat));
+	}
+	result
+}
+
+/// Parses a single commit's `-z --numstat` stream into one [`CommitStat`].
+fn parse_numstat_z(out: &str) -> CommitStat {
+	let mut tokens = out.split('\0');
+	parse_numstat_tokens(&mut tokens)
+}
+
+/// Accumulates `-z --numstat` tokens (`adds\tdels\tpath`, or empty path
+/// followed by old and new paths for renames) into a [`CommitStat`].
+fn parse_numstat_tokens<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> CommitStat {
+	let mut stat = CommitStat::default();
+	while let Some(tok) = tokens.next() {
+		let line = tok.trim_start_matches('\n');
+		if line.is_empty() {
+			continue;
+		}
+		let mut parts = line.splitn(3, '\t');
+		let (Some(adds), Some(dels), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+			continue;
+		};
+		if path.is_empty() {
+			// Rename in `-z --numstat`: old path then new path follow as two NUL
+			// tokens.
+			let _ = tokens.next();
+			let _ = tokens.next();
+		}
+		stat.files = stat.files.saturating_add(1);
+		stat.additions = stat
+			.additions
+			.saturating_add(adds.parse::<u32>().unwrap_or(0));
+		stat.deletions = stat
+			.deletions
+			.saturating_add(dels.parse::<u32>().unwrap_or(0));
+	}
+	stat
 }
 
 /// The combined change of the inclusive selection `oldest..=newest`:
@@ -2685,5 +2797,43 @@ mod tests {
 		// Out of files.
 		assert_eq!(stat("a.txt"), None);
 		assert_eq!((budget.files, budget.bytes), (0, 0));
+	}
+
+	#[test]
+	fn commit_stats_parses_text_binary_renames_and_empty_commits() {
+		let raw = concat!(
+			"\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00\x00\n",
+			"4\t2\tsrc/main.rs\x00",
+			"-\t-\timg.png\x00",
+			"3\t1\t\x00old/a.rs\x00new/a.rs\x00",
+			"\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x00\x00",
+		);
+		let parsed = parse_commit_stats_z(raw);
+		assert_eq!(parsed, vec![
+			("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), CommitStat {
+				files:     3,
+				additions: 7,
+				deletions: 3,
+			},),
+			("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), CommitStat::default(),),
+		]);
+
+		let t = TempRepo::new();
+		let first = t.commit("a.txt", "1\n2\n3\n", "first");
+		let second = t.commit("a.txt", "1\n4\n", "second");
+		let stats = commit_stats(&t.repo, &[second.clone(), first.clone()]).unwrap();
+		assert_eq!(stats.len(), 2);
+		let by_id: HashMap<_, _> = stats.into_iter().collect();
+		assert_eq!(by_id[&first], CommitStat { files: 1, additions: 3, deletions: 0 });
+		assert_eq!(by_id[&second], CommitStat { files: 1, additions: 1, deletions: 2 });
+
+		// Option-like, empty, or multiline commit ids are rejected before
+		// invoking git.
+		for bad in ["", "--all", "-n1", "abc\n--all", "abc\rdef", "abc\0def"] {
+			assert!(
+				matches!(commit_stats(&t.repo, &[bad.to_owned()]), Err(GitError::Invalid(_))),
+				"expected invalid error for {bad:?}"
+			);
+		}
 	}
 }

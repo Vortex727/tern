@@ -20,7 +20,9 @@ use stencil_thread::{Builder, Qos};
 
 use super::{Engine, Event, Job, Peeked};
 use crate::{
-	Repo, ai, ai_stage, asset, cache, diff, model::DiffRequest, ops, ovnfs, read, redact, stream,
+	Repo, ai, ai_stage, asset, cache, diff,
+	model::{DiffRequest, Oid},
+	ops, ovnfs, read, redact, stream,
 };
 
 /// Commits in a file's history.
@@ -113,7 +115,8 @@ const fn lane(job: &Job) -> Lane {
 		| Job::Refresh
 		| Job::Patch { .. }
 		| Job::RepoPrefs
-		| Job::StageUnits { .. } => Lane::Background,
+		| Job::StageUnits { .. }
+		| Job::CommitStats { .. } => Lane::Background,
 		Job::Op(_) | Job::Configure(_) => Lane::Barrier,
 	}
 }
@@ -133,11 +136,60 @@ struct Queue {
 	ready:   Condvar,
 }
 
+/// Maximum queued [`Job::CommitStats`] batches kept in [`StatsPending`];
+/// when full, the oldest queued batch is dropped so fast scrolling always
+/// serves the current visible viewport first (LIFO).
+const MAX_QUEUED_STATS_BATCHES: usize = 6;
+
+/// Pending per-commit diffstats batches processed on the dedicated
+/// low-priority `git-stats` thread so bulk `--numstat` walks never stall
+/// interactive `Lane::Read` (`Job::Detail`, `Job::Diff`, `Job::File`) or
+/// `Lane::Barrier` (`Job::Op`) jobs on `git-worker`.
+#[derive(Default)]
+struct StatsPending {
+	/// Queued `(ticket, repo, ids)` diffstats batches served in LIFO order
+	/// and capped at [`MAX_QUEUED_STATS_BATCHES`].
+	jobs:    VecDeque<(u64, Repo, Vec<Oid>)>,
+	/// The [`Worker`] was dropped: the background utility thread exits.
+	closed:  bool,
+	/// Whether the lazy `git-stats` thread has been spawned.
+	spawned: bool,
+}
+
+impl StatsPending {
+	/// Queues a diffstats batch, returning any oldest queued tickets evicted to
+	/// stay within [`MAX_QUEUED_STATS_BATCHES`].
+	fn push_stats(&mut self, ticket: u64, repo: Repo, ids: Vec<Oid>) -> Vec<u64> {
+		let mut evicted = Vec::new();
+		while self.jobs.len() >= MAX_QUEUED_STATS_BATCHES {
+			if let Some((old_ticket, ..)) = self.jobs.pop_front() {
+				evicted.push(old_ticket);
+			}
+		}
+		self.jobs.push_back((ticket, repo, ids));
+		evicted
+	}
+
+	/// Pops the most recently queued diffstats batch (LIFO).
+	fn pop_next(&mut self) -> Option<(u64, Repo, Vec<Oid>)> {
+		self.jobs.pop_back()
+	}
+}
+
+/// Queue shared with the lazy `git-stats` background thread.
+#[derive(Default)]
+struct StatsQueue {
+	pending: Mutex<StatsPending>,
+	ready:   Condvar,
+}
+
 /// Handle to one repository's git thread; dropping it stops the thread
 /// after its current job.
 pub struct Worker {
 	/// Jobs for the thread.
 	queue: Arc<Queue>,
+	/// Background diffstats queue (stopped alongside `queue` on drop).
+	stats: Arc<StatsQueue>,
 	/// Events for the UI.
 	inbox: Inbox,
 	/// The last ticket handed out.
@@ -157,11 +209,13 @@ impl Worker {
 		wake: stencil_thread::Wake,
 	) -> Self {
 		let queue = Arc::new(Queue::default());
+		let stats = Arc::new(StatsQueue::default());
 		let inbox = Inbox::default();
 		let own = Arc::downgrade(&queue);
 		let mut runner = Runner {
 			repo,
 			queue: Arc::clone(&queue),
+			stats: Arc::clone(&stats),
 			cache: cache_dir.map(cache::Writer::new),
 			limit: limit.max(1),
 			refs_sig: None,
@@ -184,7 +238,7 @@ impl Worker {
 				runner.serve();
 			})
 			.expect("spawn the git-worker thread");
-		Self { queue, inbox, next: AtomicU64::new(0) }
+		Self { queue, stats, inbox, next: AtomicU64::new(0) }
 	}
 
 	/// Queues `job`; returns its ticket (monotonic, per worker). Events carry
@@ -253,6 +307,7 @@ const fn kind(job: &Job) -> &'static str {
 		Job::Configure(_) => "configure",
 		Job::StageUnits { .. } => "stage_units",
 		Job::Blob { .. } => "blob",
+		Job::CommitStats { .. } => "commit_stats",
 	}
 }
 
@@ -260,6 +315,8 @@ impl Drop for Worker {
 	fn drop(&mut self) {
 		self.queue.pending.lock().closed = true;
 		self.queue.ready.notify_one();
+		self.stats.pending.lock().closed = true;
+		self.stats.ready.notify_one();
 	}
 }
 
@@ -307,6 +364,8 @@ struct Runner {
 	repo:      Repo,
 	/// The job queue (a newer diff cancels a streaming one).
 	queue:     Arc<Queue>,
+	/// Background diffstats queue (lazy `git-stats` thread).
+	stats:     Arc<StatsQueue>,
 	/// Where snapshots are cached, if anywhere.
 	cache:     Option<cache::Writer>,
 	/// Commits per snapshot.
@@ -500,6 +559,10 @@ impl Runner {
 				let blob = asset::blob(repo, &spec);
 				return self.emit(ticket, Event::Blob { spec, blob });
 			},
+			Job::CommitStats { ids } => {
+				self.dispatch_commit_stats(ticket, ids);
+				return;
+			},
 		};
 		let event = event.unwrap_or_else(|(what, error)| Event::Failed {
 			what:  what.into(),
@@ -607,6 +670,85 @@ impl Runner {
 		}
 		self.inbox.lock().push_back((ticket, event));
 		self.wake.wake();
+	}
+
+	/// Lazily starts the `git-stats` (`Qos::Utility`) background thread when
+	/// not yet spawned. Returns `false` if thread creation failed so callers
+	/// can fall back inline.
+	fn ensure_stats_thread(&self, pending: &mut StatsPending) -> bool {
+		if pending.spawned {
+			return true;
+		}
+		let stats = Arc::clone(&self.stats);
+		let inbox = Arc::clone(&self.inbox);
+		let wake = self.wake.clone();
+		if Builder::new("git-stats", Qos::Utility)
+			.spawn(move || serve_commit_stats(stats, inbox, wake))
+			.is_ok()
+		{
+			pending.spawned = true;
+			true
+		} else {
+			false
+		}
+	}
+
+	/// Hands a [`Job::CommitStats`] batch off to the lazy `git-stats`
+	/// (`Qos::Utility`) thread in LIFO order (capped at
+	/// [`MAX_QUEUED_STATS_BATCHES`]) so the main `git-worker` stays immediately
+	/// free for interactive `Lane::Read` requests (`Job::Detail`, `Job::Diff`,
+	/// …).
+	fn dispatch_commit_stats(&self, ticket: u64, ids: Vec<Oid>) {
+		let mut pending = self.stats.pending.lock();
+		if pending.closed {
+			return;
+		}
+		if !self.ensure_stats_thread(&mut pending) {
+			drop(pending);
+			let event = read::commit_stats(&self.repo, &ids).map_or_else(
+				|error| Event::Failed { what: "commit stats".into(), error: error.to_string() },
+				Event::CommitStats,
+			);
+			self.emit(ticket, event);
+			return;
+		}
+		let evicted = pending.push_stats(ticket, self.repo.clone(), ids);
+		self.stats.ready.notify_one();
+		drop(pending);
+		for old_ticket in evicted {
+			self.emit(old_ticket, Event::Failed {
+				what:  "commit stats".into(),
+				error: "superseded".into(),
+			});
+		}
+	}
+}
+
+/// Processes queued [`Job::CommitStats`] batches off the main `git-worker`
+/// thread in LIFO order.
+fn serve_commit_stats(stats: Arc<StatsQueue>, inbox: Inbox, wake: stencil_thread::Wake) {
+	loop {
+		let (ticket, repo, ids) = {
+			let mut pending = stats.pending.lock();
+			if pending.closed {
+				return;
+			}
+			if let Some(job) = pending.pop_next() {
+				job
+			} else {
+				stats.ready.wait(&mut pending);
+				continue;
+			}
+		};
+		let event = read::commit_stats(&repo, &ids).map_or_else(
+			|error| Event::Failed { what: "commit stats".into(), error: error.to_string() },
+			Event::CommitStats,
+		);
+		if let Event::Failed { what, error } = &event {
+			tracing::warn!(what = %what, ticket, error = %redact(error), "git read failed");
+		}
+		inbox.lock().push_back((ticket, event));
+		wake.wake();
 	}
 }
 
@@ -797,5 +939,48 @@ mod tests {
 		assert_eq!(pending.pop(), Some((7, diff)));
 		assert_eq!(pending.pop(), Some((8, Job::Refresh)), "the view's refresh is answered");
 		assert_eq!(pending.pop(), None);
+	}
+
+	#[test]
+	fn commit_stats_runs_on_background_thread_and_delivers_alongside_detail() {
+		let t = TempRepo::with_commit();
+		let head = t.head();
+		let worker = Worker::spawn(t.repo.clone(), None, DEFAULT_LIMIT, stencil_thread::Wake::Noop);
+		let stats_ticket = worker.submit(Job::CommitStats { ids: vec![head.clone()] });
+		let detail_ticket = worker.submit(Job::Detail { id: head.clone(), tree: false });
+		let events = drain_until(&worker, |events| {
+			events.iter().any(|(t, _)| *t == stats_ticket)
+				&& events.iter().any(|(t, _)| *t == detail_ticket)
+		});
+		assert!(events.iter().any(|(t, e)| {
+			*t == stats_ticket
+				&& matches!(e, Event::CommitStats(entries) if entries.iter().any(|(id, _)| id == &head))
+		}));
+		assert!(
+			events
+				.iter()
+				.any(|(t, e)| { *t == detail_ticket && matches!(e, Event::Detail(d) if d.id == head) })
+		);
+	}
+
+	#[test]
+	fn stats_queue_serves_lifo_stats_capped() {
+		let t = TempRepo::with_commit();
+		let mut pending = StatsPending::default();
+		let mut evicted = Vec::new();
+		for i in 1..=8u64 {
+			evicted.extend(pending.push_stats(i, t.repo.clone(), vec![format!("{i:040x}")]));
+		}
+		// Capped at MAX_QUEUED_STATS_BATCHES (6): oldest batches 1 and 2 evicted.
+		assert_eq!(pending.jobs.len(), MAX_QUEUED_STATS_BATCHES);
+		assert_eq!(evicted, vec![1, 2]);
+
+		// Remaining stats batches pop in LIFO order: 8, 7, 6, 5, 4, 3.
+		let mut popped = Vec::new();
+		while let Some((ticket, ..)) = pending.pop_next() {
+			popped.push(ticket);
+		}
+		assert_eq!(popped, vec![8, 7, 6, 5, 4, 3]);
+		assert!(pending.pop_next().is_none());
 	}
 }

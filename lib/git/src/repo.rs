@@ -9,7 +9,8 @@
 //! overwrites a newer one.
 
 use std::{
-	collections::{BTreeSet, HashMap},
+	cell::RefCell,
+	collections::{BTreeSet, HashMap, VecDeque},
 	path::PathBuf,
 	rc::Rc,
 	sync::Arc,
@@ -17,6 +18,7 @@ use std::{
 };
 
 use serde_json::Value;
+use stencil_hash::{HashMap as FastHashMap, HashSet};
 use stencil_i18n::tr;
 use web_time::Instant;
 
@@ -25,6 +27,10 @@ use crate::{
 	ai::{Ai, Gateway},
 	ai_stage,
 	asset::Blob,
+	graph::{
+		CommitStat, RowStatsConstraints, SearchMode, author_key, is_filtered_view,
+		row_stats_constraints, visible_commit_indices,
+	},
 	model::{
 		Change, Commit, CommitDetail, DiffDoc, DiffRequest, FileDoc, LineSel, Oid, Progress,
 		RangeDetail, Record, RepoPrefs, Rev, ReviewDetail, ReviewSource, RowKind, Scope, Snapshot,
@@ -40,6 +46,76 @@ use crate::{Repo, worker::Worker};
 
 /// Back / forward entries kept per repository ([`RepoSession::travel`]).
 const NAV_DEPTH: usize = 50;
+
+/// Maximum per-commit diffstats entries kept in [`CommitStatsCache`].
+pub const COMMIT_STATS_CACHE_LIMIT: usize = 4_096;
+
+/// Bounded FIFO cache of per-commit diffstats for the graph's `Changes` column.
+///
+/// Stored behind `Rc<RefCell<CommitStatsCache>>` on [`RepoSession`] so
+/// incoming [`Event::CommitStats`] and [`Event::Detail`] updates mutate in
+/// place without deep-cloning the map via `Rc::make_mut` while graph rows hold
+/// a shared `Rc` handle.
+#[derive(Clone, Debug, Default)]
+pub struct CommitStatsCache {
+	entries: FastHashMap<Oid, CommitStat>,
+	order:   VecDeque<Oid>,
+}
+
+impl CommitStatsCache {
+	/// Looks up cached diffstats for `oid`.
+	#[must_use]
+	pub fn get(&self, oid: &str) -> Option<CommitStat> {
+		self.entries.get(oid).copied()
+	}
+
+	/// Whether `oid` is present in the cache.
+	#[must_use]
+	pub fn contains_key(&self, oid: &str) -> bool {
+		self.entries.contains_key(oid)
+	}
+
+	/// Number of cached commit diffstat entries.
+	#[must_use]
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+
+	/// Whether the cache is empty.
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty()
+	}
+
+	/// Inserts `(oid, stat)` in place, evicting the oldest entry if the cache
+	/// has reached [`COMMIT_STATS_CACHE_LIMIT`]. Returns the previous value if
+	/// `oid` was already cached.
+	pub fn insert(&mut self, oid: Oid, stat: CommitStat) -> Option<CommitStat> {
+		if let Some(existing) = self.entries.get_mut(&oid) {
+			return Some(std::mem::replace(existing, stat));
+		}
+		while self.entries.len() >= COMMIT_STATS_CACHE_LIMIT {
+			let Some(oldest) = self.order.pop_front() else {
+				break;
+			};
+			self.entries.remove(&oldest);
+		}
+		self.order.push_back(oid.clone());
+		self.entries.insert(oid, stat);
+		None
+	}
+
+	/// Iterates over all cached [`CommitStat`] values.
+	pub fn values(&self) -> impl Iterator<Item = &CommitStat> {
+		self.entries.values()
+	}
+
+	/// Removes all cached entries.
+	pub fn clear(&mut self) {
+		self.entries.clear();
+		self.order.clear();
+	}
+}
 
 /// How many times its own cost periodic polls rest after a refresh.
 ///
@@ -404,6 +480,9 @@ pub struct Search {
 	pub hits:  Vec<usize>,
 	/// Index into `hits`.
 	pub cur:   usize,
+	/// Highlight matches in place (`Normal`) or filter to matching commits
+	/// (`Filter`).
+	pub mode:  SearchMode,
 }
 
 /// The commit composer.
@@ -578,92 +657,115 @@ struct Tickets {
 	prefs:    u64,
 	/// The latest auto-fetch: notes only its failure.
 	fetch:    u64,
+	/// Per-commit diffstats for the graph's `Changes` column.
+	stats:    u64,
 }
 
 /// One open repository.
 pub struct RepoSession {
 	/// Worktree root (on [`Self::host`]).
-	pub root:            PathBuf,
+	pub root:              PathBuf,
 	/// The host it is on ([`crate::repos::LOCAL`]: this machine's slot).
-	pub host:            u8,
+	pub host:              u8,
 	/// Where its jobs run.
-	worker:              Box<dyn Engine>,
+	worker:                Box<dyn Engine>,
 	/// The latest snapshot (provisional until `ready`). Replace it with
 	/// [`Self::set_snapshot`]; status updates change `working` and
 	/// `operation` in place.
-	pub snap:            Rc<Snapshot>,
+	pub snap:              Rc<Snapshot>,
 	/// Bumped by every [`Self::set_snapshot`], never by status updates: what
 	/// the history rows show changes only when it does.
-	history:             u64,
+	history:               u64,
 	/// A complete snapshot arrived; mutations are allowed.
-	pub ready:           bool,
+	pub ready:             bool,
 	/// History rows requested.
-	pub limit:           usize,
+	pub limit:             usize,
 	/// What is selected.
-	pub sel:             Selection,
+	pub sel:               Selection,
 	/// The selected commit's detail.
-	pub detail:          Option<Rc<CommitDetail>>,
+	pub detail:            Option<Rc<CommitDetail>>,
 	/// The selected range's detail.
-	pub range:           Option<Rc<RangeDetail>>,
+	pub range:             Option<Rc<RangeDetail>>,
 	/// The review source read last ([`Self::read_review`]).
-	pub review:          Option<ReviewRead>,
+	pub review:            Option<ReviewRead>,
 	/// "View all files" in the commit detail.
-	pub all_files:       bool,
+	pub all_files:         bool,
 	/// The diff surface.
-	pub open:            Option<Open>,
+	pub open:              Option<Open>,
 	/// Another file's diff read for a preview ([`Self::peek_file`]).
-	pub peek:            Option<Peek>,
+	pub peek:              Option<Peek>,
 	/// Graph search (open when `Some`).
-	pub search:          Option<Search>,
+	pub search:            Option<Search>,
+	/// Active graph author filter (canonical lowercased author keys).
+	pub author_filter:     HashSet<String>,
+	/// Cached per-commit diffstats for the graph's `Changes` column.
+	pub commit_stats:      Rc<RefCell<CommitStatsCache>>,
+	/// Tukey IQR bounds across loaded [`Self::commit_stats`].
+	pub stats_constraints: RowStatsConstraints,
+	/// A commit diffstats batch is currently in flight.
+	pub stats_loading:     bool,
+	/// Bumped whenever [`Self::commit_stats`] changes.
+	stats_version:         u64,
+	/// Bumped whenever an in-flight diffstats batch is evicted (e.g.
+	/// superseded) and dropped from [`Self::stats_in_flight`] without caching.
+	pub stats_evictions:   u64,
+	/// Commit ids in currently in-flight [`Job::CommitStats`] batches.
+	stats_in_flight:       HashSet<Oid>,
+	/// Per-ticket OID batches currently in flight for [`Job::CommitStats`].
+	stats_batches:         HashMap<u64, Vec<Oid>>,
+	/// Commit ids whose diffstats batch failed (skipped until snapshot/reload).
+	stats_failed:          HashSet<Oid>,
+	/// Set when the host daemon is too old to serve [`Job::CommitStats`].
+	stats_unsupported:     bool,
 	/// Graph row the view should scroll to next (taken by the view).
-	pub reveal:          Option<usize>,
+	pub reveal:            Option<usize>,
 	/// The commit composer.
-	pub composer:        Composer,
+	pub composer:          Composer,
 	/// Working-tree paths checked for "Stage selected".
-	pub checked:         BTreeSet<String>,
+	pub checked:           BTreeSet<String>,
 	/// The kind of change each working-tree list shows alone.
-	pub only:            Only,
+	pub only:              Only,
 	/// Undo journal, newest last.
-	pub undo:            Vec<Record>,
+	pub undo:              Vec<Record>,
 	/// Redo journal, newest last.
-	pub redo:            Vec<Record>,
+	pub redo:              Vec<Record>,
 	/// Operations in flight.
-	pub running:         Vec<Pending>,
-	pending_kinds:       Vec<(u64, PendingKind)>,
+	pub running:           Vec<Pending>,
+	pending_kinds:         Vec<(u64, PendingKind)>,
 	/// Completion listeners for operations requested by automation.
-	observers:           Vec<(u64, flume::Sender<Result<String, String>>)>,
+	observers:             Vec<(u64, flume::Sender<Result<String, String>>)>,
 	/// LFS and sparse checkout state (Preferences › Repository).
-	pub prefs:           Option<RepoPrefs>,
+	pub prefs:             Option<RepoPrefs>,
 	/// The AI answer shown in the inspector.
-	pub ai:              Option<AiPanel>,
+	pub ai:                Option<AiPanel>,
 	/// Unix seconds of the last successful fetch.
-	pub last_fetch:      Option<i64>,
+	pub last_fetch:        Option<i64>,
 	/// Bumped on every change the views render.
-	pub version:         u64,
+	pub version:           u64,
 	/// How diffs treat whitespace (every opened diff asks with it).
-	pub whitespace:      Whitespace,
+	pub whitespace:        Whitespace,
 	/// AI staging in progress or its last outcome (the WIP banner).
-	pub staging:         Option<AiStaging>,
+	pub staging:           Option<AiStaging>,
 	/// Compose asked with nothing staged: its patch is requested once the
 	/// Stage all it started finishes.
-	compose_after_stage: bool,
+	compose_after_stage:   bool,
 	/// AI staging tickets whose answers are no longer wanted
 	/// ([`Self::take_canceled`]).
-	canceled:            Vec<u64>,
+	canceled:              Vec<u64>,
 	/// Back / forward history of selections and open files.
-	nav:                 Nav,
+	nav:                   Nav,
 	/// Latest tickets.
-	tickets:             Tickets,
+	tickets:               Tickets,
 	/// Stored file reads by ticket ([`Self::read_blob`]): `None` until their
 	/// answer arrived.
-	blobs:               HashMap<u64, Option<Blob>>,
+	blobs:                 HashMap<u64, Option<Blob>>,
 	/// The newest [`Self::refresh`] not answered yet: its ticket and when it
 	/// was asked.
-	refreshing:          Option<(u64, Instant)>,
+	refreshing:            Option<(u64, Instant)>,
 	/// Polls leave the repository be until then ([`POLL_REST`]).
-	rest_until:          Option<Instant>,
+	rest_until:            Option<Instant>,
 	/// The status reads applied ([`Self::status_read`]).
-	read:                StatusRead,
+	read:                  StatusRead,
 }
 
 /// AI-assisted staging of the working tree ([`crate::ai_stage`]).
@@ -754,6 +856,16 @@ impl RepoSession {
 			open: None,
 			peek: None,
 			search: None,
+			author_filter: HashSet::default(),
+			commit_stats: Rc::new(RefCell::new(CommitStatsCache::default())),
+			stats_constraints: RowStatsConstraints::default(),
+			stats_loading: false,
+			stats_version: 0,
+			stats_evictions: 0,
+			stats_in_flight: HashSet::default(),
+			stats_batches: HashMap::default(),
+			stats_failed: HashSet::default(),
+			stats_unsupported: false,
 			reveal: None,
 			composer: Composer::default(),
 			checked: BTreeSet::new(),
@@ -926,6 +1038,26 @@ impl RepoSession {
 				if ticket != self.tickets.detail {
 					return None;
 				}
+				if !self.commit_stats.borrow().contains_key(&detail.id) {
+					let stat = CommitStat {
+						files:     u32::try_from(detail.files.len()).unwrap_or(u32::MAX),
+						additions: detail
+							.files
+							.iter()
+							.fold(0_u32, |a, f| a.saturating_add(f.adds)),
+						deletions: detail
+							.files
+							.iter()
+							.fold(0_u32, |a, f| a.saturating_add(f.dels)),
+					};
+					self.stats_failed.remove(&detail.id);
+					self.stats_in_flight.remove(&detail.id);
+					self
+						.commit_stats
+						.borrow_mut()
+						.insert(detail.id.clone(), stat);
+					self.recompute_stats_constraints();
+				}
 				self.detail = Some(Rc::from(detail));
 			},
 			Event::Range(range) => {
@@ -1061,6 +1193,36 @@ impl RepoSession {
 				}
 				return None;
 			},
+			Event::CommitStats(entries) => {
+				self.stats_unsupported = false;
+				let mut changed = false;
+				{
+					let mut stats = self.commit_stats.borrow_mut();
+					for (oid, stat) in entries {
+						self.stats_failed.remove(&oid);
+						self.stats_in_flight.remove(&oid);
+						if stats.insert(oid, stat) != Some(stat) {
+							changed = true;
+						}
+					}
+					if let Some(batch) = self.stats_batches.remove(&ticket) {
+						for oid in batch {
+							self.stats_in_flight.remove(&oid);
+							if !stats.contains_key(&oid) {
+								stats.insert(oid, CommitStat::default());
+								changed = true;
+							}
+						}
+					}
+				}
+				if self.stats_batches.is_empty() {
+					self.stats_in_flight.clear();
+					self.stats_loading = false;
+				}
+				if changed {
+					self.recompute_stats_constraints();
+				}
+			},
 		}
 		self.touch();
 		None
@@ -1071,6 +1233,44 @@ impl RepoSession {
 		let t = self.tickets;
 		if let Some(peek) = self.peek.as_mut().filter(|_| ticket == t.peek) {
 			peek.error = Some(error.to_owned());
+			return;
+		}
+		if what == "commit stats" {
+			let batch = self.stats_batches.remove(&ticket);
+			if error.contains("read commit diffstats there") {
+				self.stats_unsupported = true;
+				self.stats_batches.clear();
+				self.stats_in_flight.clear();
+				self.stats_failed.clear();
+				self.stats_loading = false;
+			} else if error == "superseded" {
+				// Evicted from the LIFO utility queue while scrolling fast:
+				// release the OIDs without marking them permanently failed so
+				// scrolling back re-requests them cleanly.
+				if let Some(oids) = batch {
+					for oid in oids {
+						self.stats_in_flight.remove(&oid);
+					}
+				}
+				self.stats_evictions += 1;
+				if self.stats_batches.is_empty() {
+					self.stats_in_flight.clear();
+					self.stats_loading = false;
+				}
+			} else {
+				if let Some(oids) = batch {
+					for oid in oids {
+						self.stats_in_flight.remove(&oid);
+						self.stats_failed.insert(oid);
+					}
+				} else if ticket == self.tickets.stats {
+					self.stats_failed.extend(self.stats_in_flight.drain());
+				}
+				if self.stats_batches.is_empty() {
+					self.stats_in_flight.clear();
+					self.stats_loading = false;
+				}
+			}
 			return;
 		}
 		if what == "whole sides" {
@@ -1230,6 +1430,7 @@ impl RepoSession {
 	pub fn set_snapshot(&mut self, snap: Rc<Snapshot>) {
 		self.snap = snap;
 		self.history += 1;
+		self.stats_failed.clear();
 	}
 
 	/// Changes with every [`Self::set_snapshot`] and only then: equal values
@@ -1243,10 +1444,7 @@ impl RepoSession {
 	/// snapshot; `changed`: the open file's status entry changed
 	/// ([`Self::open_changed`]).
 	fn after_snapshot(&mut self, changed: bool) {
-		if let Some(search) = &mut self.search {
-			search.hits = graph_hits(&self.snap.commits, &search.query);
-			search.cur = search.cur.min(search.hits.len().saturating_sub(1));
-		}
+		self.recompute_search_hits();
 		// A truncated or history-only preview can't tell us a selected
 		// commit or an open working-tree file is gone.
 		if self.snap.provisional {
@@ -1439,6 +1637,8 @@ impl RepoSession {
 	/// Explicit reload: re-read the graph and all worktrees even when refs
 	/// match.
 	pub fn reload(&mut self) {
+		self.stats_failed.clear();
+		self.stats_unsupported = false;
 		self.tickets.snapshot = self
 			.worker
 			.submit(Job::Snapshot { limit: self.snap.limit.max(FIRST_PAGE) });
@@ -1515,14 +1715,31 @@ impl RepoSession {
 		let index = |id: &str| self.snap.commits.iter().position(|c| c.id == id);
 		let ids = match (&self.sel, extend, toggle) {
 			(Selection::Commits { anchor, .. }, true, _) => {
-				let (Some(a), Some(b)) = (index(anchor), index(id)) else {
-					return self.pick_commit(id, false, false);
+				let ids = if self.is_graph_filtered() {
+					let visible = self.visible_commits();
+					let pos = |target: &str| {
+						visible
+							.iter()
+							.position(|&i| self.snap.commits[i].id == target)
+					};
+					let (Some(a), Some(b)) = (pos(anchor), pos(id)) else {
+						return self.pick_commit(id, false, false);
+					};
+					let (lo, hi) = (a.min(b), a.max(b));
+					visible[lo..=hi]
+						.iter()
+						.map(|&i| self.snap.commits[i].id.clone())
+						.collect()
+				} else {
+					let (Some(a), Some(b)) = (index(anchor), index(id)) else {
+						return self.pick_commit(id, false, false);
+					};
+					let (lo, hi) = (a.min(b), a.max(b));
+					self.snap.commits[lo..=hi]
+						.iter()
+						.map(|c| c.id.clone())
+						.collect()
 				};
-				let (lo, hi) = (a.min(b), a.max(b));
-				let ids = self.snap.commits[lo..=hi]
-					.iter()
-					.map(|c| c.id.clone())
-					.collect();
 				self.sel = Selection::Commits { ids, anchor: anchor.clone() };
 				None
 			},
@@ -1629,6 +1846,25 @@ impl RepoSession {
 	pub fn step(&mut self, delta: isize) {
 		let commits = &self.snap.commits;
 		if commits.is_empty() {
+			return;
+		}
+		if self.is_graph_filtered() {
+			let visible = self.visible_commits();
+			if visible.is_empty() {
+				return;
+			}
+			let current = match &self.sel {
+				Selection::Commits { anchor, .. } => {
+					visible.iter().position(|&i| &commits[i].id == anchor)
+				},
+				_ => None,
+			};
+			let next_pos =
+				current.map_or_default(|at| at.saturating_add_signed(delta).min(visible.len() - 1));
+			let row = visible[next_pos];
+			let id = commits[row].id.clone();
+			self.select_commit(&id, false, false);
+			self.reveal = Some(row);
 			return;
 		}
 		let current = match &self.sel {
@@ -1803,6 +2039,26 @@ impl RepoSession {
 
 	// --------------------------------------------------------------- search
 
+	/// Recomputes [`Search::hits`] for the current query and active author
+	/// filter.
+	fn recompute_search_hits(&mut self) {
+		let Some(search) = &mut self.search else {
+			return;
+		};
+		let mut hits = graph_hits(&self.snap.commits, &search.query);
+		if !self.author_filter.is_empty() {
+			let commits = &self.snap.commits;
+			let filter = &self.author_filter;
+			hits.retain(|&idx| {
+				commits
+					.get(idx)
+					.is_some_and(|c| filter.contains(&author_key(c)))
+			});
+		}
+		search.hits = hits;
+		search.cur = search.cur.min(search.hits.len().saturating_sub(1));
+	}
+
 	/// Opens graph search (or keeps it open).
 	pub fn open_search(&mut self) {
 		if self.search.is_none() {
@@ -1811,17 +2067,185 @@ impl RepoSession {
 		}
 	}
 
+	/// Asks the graph to scroll the selected commit's anchor back into view.
+	fn reveal_selected(&mut self) {
+		if let Selection::Commits { anchor, .. } = &self.sel
+			&& let Some(row) = self.snap.commits.iter().position(|c| &c.id == anchor)
+		{
+			self.reveal = Some(row);
+		}
+	}
+
 	/// Closes graph search.
 	pub fn close_search(&mut self) {
 		self.search = None;
+		self.reveal_selected();
 		self.touch();
 	}
 
 	/// Sets the graph search query and jumps to the first hit.
 	pub fn set_search(&mut self, query: &str) {
-		let hits = graph_hits(&self.snap.commits, query);
-		self.search = Some(Search { query: query.to_owned(), hits, cur: 0 });
+		let mode = self.search.as_ref().map_or_default(|s| s.mode);
+		self.search = Some(Search { query: query.to_owned(), hits: Vec::new(), cur: 0, mode });
+		self.recompute_search_hits();
 		self.show_hit();
+	}
+
+	/// Sets how graph search displays matches (`Normal` highlight vs `Filter`
+	/// list).
+	pub fn set_search_mode(&mut self, mode: SearchMode) {
+		let Some(search) = &mut self.search else {
+			return;
+		};
+		if search.mode == mode {
+			return;
+		}
+		search.mode = mode;
+		let has_hits = !search.hits.is_empty();
+		if mode == SearchMode::Filter && has_hits {
+			self.show_hit();
+		} else {
+			self.reveal_selected();
+			self.touch();
+		}
+	}
+
+	/// Toggles between `Normal` highlight and `Filter` list search modes.
+	pub fn toggle_search_mode(&mut self) {
+		let Some(next) = self.search.as_ref().map(|s| match s.mode {
+			SearchMode::Normal => SearchMode::Filter,
+			SearchMode::Filter => SearchMode::Normal,
+		}) else {
+			return;
+		};
+		self.set_search_mode(next);
+	}
+
+	/// Toggles author filter membership for canonical author key `key`.
+	pub fn toggle_author_filter(&mut self, key: &str) {
+		let key = key.trim().to_lowercase();
+		if key.is_empty() {
+			return;
+		}
+		if !self.author_filter.remove(&key) {
+			self.author_filter.insert(key);
+		}
+		self.recompute_search_hits();
+		self.reveal_selected();
+		self.touch();
+	}
+
+	/// Clears every active graph author filter.
+	pub fn clear_author_filter(&mut self) {
+		if self.author_filter.is_empty() {
+			return;
+		}
+		self.author_filter.clear();
+		self.recompute_search_hits();
+		self.reveal_selected();
+		self.touch();
+	}
+
+	/// Whether at least one author filter is active.
+	pub fn has_author_filter(&self) -> bool {
+		!self.author_filter.is_empty()
+	}
+
+	/// Whether the graph commit list is currently filtered by author or search
+	/// filter mode.
+	pub fn is_graph_filtered(&self) -> bool {
+		let (mode, active) = self
+			.search
+			.as_ref()
+			.map_or((SearchMode::Normal, false), |s| (s.mode, !s.query.trim().is_empty()));
+		is_filtered_view(&self.author_filter, mode, active)
+	}
+
+	/// Commit indices into [`Snapshot::commits`] currently visible in the graph
+	/// under active author and search filters.
+	pub fn visible_commits(&self) -> Vec<usize> {
+		let (hits, mode, active) = self
+			.search
+			.as_ref()
+			.map_or((&[][..], SearchMode::Normal, false), |s| {
+				(s.hits.as_slice(), s.mode, !s.query.trim().is_empty())
+			});
+		visible_commit_indices(&self.snap.commits, &self.author_filter, hits, mode, active)
+	}
+
+	/// Revision counter bumped whenever [`Self::commit_stats`] changes.
+	pub const fn stats_version(&self) -> u64 {
+		self.stats_version
+	}
+
+	/// Whether diffstats for `oid` should be requested.
+	pub fn needs_commit_stats(&self, oid: &str) -> bool {
+		!self.stats_unsupported
+			&& !self.commit_stats.borrow().contains_key(oid)
+			&& !self.stats_failed.contains(oid)
+	}
+
+	/// Requests per-commit diffstats for any commit ids in `ids` not already
+	/// cached, failed, or already in flight, chunked into bounded viewport
+	/// slices so initial batches land quickly without saturating git.
+	pub fn request_commit_stats(&mut self, ids: Vec<Oid>) {
+		const COMMIT_STATS_BATCH_SIZE: usize = 32;
+
+		if self.stats_unsupported {
+			return;
+		}
+		let mut missing: Vec<Oid> = Vec::new();
+		let mut seen = HashSet::default();
+		{
+			let stats = self.commit_stats.borrow();
+			for id in ids {
+				if !stats.contains_key(&id)
+					&& !self.stats_failed.contains(&id)
+					&& !self.stats_in_flight.contains(&id)
+					&& seen.insert(id.clone())
+				{
+					missing.push(id);
+				}
+			}
+		}
+		if missing.is_empty() {
+			return;
+		}
+		for id in &missing {
+			self.stats_in_flight.insert(id.clone());
+		}
+		for chunk in missing.chunks(COMMIT_STATS_BATCH_SIZE) {
+			let batch = chunk.to_vec();
+			let ticket = self.worker.submit(Job::CommitStats { ids: batch.clone() });
+			self.tickets.stats = ticket;
+			self.stats_batches.insert(ticket, batch);
+		}
+		self.stats_loading = true;
+		self.touch();
+	}
+
+	/// Recomputes Tukey IQR fences over a bounded sample of cached commit
+	/// diffstats (capped at `1024` entries out of the `≤ 4096` cache) and bumps
+	/// [`Self::stats_version`] so visible rows pick up newly loaded diffstats.
+	fn recompute_stats_constraints(&mut self) {
+		const SAMPLE_LIMIT: usize = 1_024;
+		let totals: Vec<u32> = {
+			let stats = self.commit_stats.borrow();
+			let len = stats.len();
+			if len <= SAMPLE_LIMIT {
+				stats.values().map(|s| s.total()).collect()
+			} else {
+				let step = (len / SAMPLE_LIMIT).max(1);
+				stats
+					.values()
+					.step_by(step)
+					.take(SAMPLE_LIMIT)
+					.map(|s| s.total())
+					.collect()
+			}
+		};
+		self.stats_constraints = row_stats_constraints(&totals);
+		self.stats_version += 1;
 	}
 
 	/// Moves to the next (`1`) or previous (`-1`) hit, wrapping.
@@ -2832,8 +3256,8 @@ mod tests {
 	};
 
 	use super::{
-		HunkMove, NAV_DEPTH, Open, OpenMode, Quiet, RepoPlace, RepoSession, Selection, Travel,
-		adjacent, diff_hits, graph_hits, hunk_move,
+		HunkMove, NAV_DEPTH, Open, OpenMode, Quiet, RepoPlace, RepoSession, SearchMode, Selection,
+		Travel, adjacent, diff_hits, graph_hits, hunk_move,
 	};
 	use crate::{
 		GitConfig,
@@ -3898,5 +4322,208 @@ mod tests {
 		script.answer(&mut s, 1, status(vec![edited("b", 21)]));
 		assert!(s.open.is_none(), "its file left the status");
 		assert_eq!(script.diffs().len(), 3);
+	}
+
+	#[test]
+	fn commit_stats_failures_do_not_retry_until_snapshot_or_reload() {
+		let script = Script::default();
+		let mut s = script.session();
+		let stats_jobs = |script: &Script| -> usize {
+			script
+				.0
+				.jobs
+				.borrow()
+				.iter()
+				.filter(|j| matches!(j, Job::CommitStats { .. }))
+				.count()
+		};
+		let oid_a = String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+		let oid_b = String::from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+		s.request_commit_stats(vec![oid_a.clone()]);
+		assert!(s.stats_loading);
+		assert_eq!(stats_jobs(&script), 1);
+		let ticket = script.0.ticket.get();
+		script.answer(&mut s, ticket, Event::Failed {
+			what:  "commit stats".into(),
+			error: String::from("git failed"),
+		});
+		assert!(!s.stats_loading);
+		assert!(!s.needs_commit_stats(&oid_a));
+		assert!(s.needs_commit_stats(&oid_b));
+		// Re-requesting the failed OID does not loop.
+		s.request_commit_stats(vec![oid_a.clone()]);
+		assert!(!s.stats_loading);
+		assert_eq!(stats_jobs(&script), 1);
+
+		// A new snapshot clears per-OID failures.
+		s.set_snapshot(Rc::new(Snapshot::default()));
+		assert!(s.needs_commit_stats(&oid_a));
+		s.request_commit_stats(vec![oid_a.clone()]);
+		assert_eq!(stats_jobs(&script), 2);
+		let ticket = script.0.ticket.get();
+		script.answer(&mut s, ticket, Event::Failed {
+			what:  "commit stats".into(),
+			error: String::from("box runs an older daemon. Update to read commit diffstats there."),
+		});
+		assert!(!s.stats_loading);
+		assert!(!s.needs_commit_stats(&oid_a));
+		assert!(!s.needs_commit_stats(&oid_b));
+		s.request_commit_stats(vec![oid_b.clone()]);
+		assert_eq!(stats_jobs(&script), 2);
+
+		// Reload clears unsupported state so upgraded daemons can serve stats.
+		s.reload();
+		assert!(s.needs_commit_stats(&oid_b));
+		s.request_commit_stats(vec![oid_b]);
+		assert_eq!(stats_jobs(&script), 3);
+	}
+
+	#[test]
+	fn filter_and_search_mode_changes_preserve_selection_reveal() {
+		let script = Script::default();
+		let mut s = script.session();
+		let mut c0 = commit("a", "first", "Ada");
+		c0.email = String::from("ada@example.com");
+		let mut c1 = commit("b", "second match", "Bob");
+		c1.email = String::from("bob@example.com");
+		let mut c2 = commit("c", "third", "Ada");
+		c2.email = String::from("ada@example.com");
+		script.answer(
+			&mut s,
+			1,
+			Event::Snapshot(Box::new(Snapshot { commits: vec![c0, c1, c2], ..Snapshot::default() })),
+		);
+		s.select_commit("c", false, false);
+		s.reveal = None;
+
+		s.open_search();
+		s.set_search("match");
+		assert_eq!(s.reveal.take(), Some(1));
+
+		s.select_commit("c", false, false);
+		s.reveal = None;
+		s.toggle_search_mode();
+		assert_eq!(s.reveal.take(), Some(1), "entering Filter mode reveals current hit");
+
+		s.toggle_search_mode();
+		assert_eq!(s.reveal.take(), Some(1), "leaving Filter mode reveals selected commit");
+
+		s.set_search_mode(SearchMode::Filter);
+		assert_eq!(s.reveal.take(), Some(1));
+		s.close_search();
+		assert_eq!(s.reveal.take(), Some(1), "closing search reveals selected commit");
+
+		s.select_commit("c", false, false);
+		s.reveal = None;
+		s.toggle_author_filter("ada@example.com");
+		assert_eq!(s.reveal.take(), Some(2));
+		s.clear_author_filter();
+		assert_eq!(s.reveal.take(), Some(2), "clearing author filter reveals selected commit");
+	}
+
+	#[test]
+	fn request_commit_stats_chunks_large_batches() {
+		let script = Script::default();
+		let mut s = script.session();
+		let ids: Vec<String> = (0..70).map(|i| format!("{i:040x}")).collect();
+		s.request_commit_stats(ids);
+		let sizes: Vec<usize> = script
+			.0
+			.jobs
+			.borrow()
+			.iter()
+			.filter_map(|job| match job {
+				Job::CommitStats { ids } => Some(ids.len()),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(sizes, vec![32, 32, 6]);
+	}
+
+	#[test]
+	fn superseded_commit_stats_increments_evictions_and_releases_in_flight() {
+		let script = Script::default();
+		let mut s = script.session();
+		let stats_jobs = |script: &Script| {
+			script
+				.0
+				.jobs
+				.borrow()
+				.iter()
+				.filter(|j| matches!(j, Job::CommitStats { .. }))
+				.count()
+		};
+		let oid_a = String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+		let oid_b = String::from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+		assert_eq!(s.stats_evictions, 0);
+		s.request_commit_stats(vec![oid_a.clone(), oid_b.clone()]);
+		assert!(s.stats_loading);
+		assert!(s.stats_in_flight.contains(&oid_a));
+		assert!(s.stats_in_flight.contains(&oid_b));
+		assert_eq!(stats_jobs(&script), 1);
+
+		let ticket = script.0.ticket.get();
+		script.answer(&mut s, ticket, Event::Failed {
+			what:  "commit stats".into(),
+			error: String::from("superseded"),
+		});
+		assert_eq!(s.stats_evictions, 1);
+		assert!(!s.stats_loading);
+		assert!(!s.stats_in_flight.contains(&oid_a));
+		assert!(!s.stats_in_flight.contains(&oid_b));
+		assert!(s.needs_commit_stats(&oid_a));
+		assert!(s.needs_commit_stats(&oid_b));
+
+		// Evicted OIDs are immediately eligible for re-request.
+		s.request_commit_stats(vec![oid_a.clone()]);
+		assert_eq!(stats_jobs(&script), 2);
+		assert!(s.stats_in_flight.contains(&oid_a));
+
+		// Permanent failures do not bump `stats_evictions`.
+		let ticket2 = script.0.ticket.get();
+		script.answer(&mut s, ticket2, Event::Failed {
+			what:  "commit stats".into(),
+			error: String::from("git failed"),
+		});
+		assert_eq!(s.stats_evictions, 1);
+		assert!(!s.stats_in_flight.contains(&oid_a));
+		assert!(!s.needs_commit_stats(&oid_a));
+	}
+
+	#[test]
+	fn commit_stats_cache_mutates_in_place_and_evicts_oldest_beyond_limit() {
+		use super::{COMMIT_STATS_CACHE_LIMIT, CommitStat, Oid};
+		let script = Script::default();
+		let mut s = script.session();
+		// Hold an extra Rc clone like the graph view's RowSource does.
+		let shared = Rc::clone(&s.commit_stats);
+		let oid0 = format!("{:040x}", 0usize);
+		let oid_last = format!("{COMMIT_STATS_CACHE_LIMIT:040x}");
+		let entries: Vec<(Oid, CommitStat)> = (0..=COMMIT_STATS_CACHE_LIMIT)
+			.map(|i| {
+				(format!("{i:040x}"), CommitStat {
+					files:     1,
+					additions: u32::try_from(i).unwrap_or(u32::MAX),
+					deletions: 0,
+				})
+			})
+			.collect();
+		script.answer(&mut s, 1, Event::CommitStats(entries));
+
+		// In-place mutation: view's Rc points to the exact same allocation.
+		assert!(Rc::ptr_eq(&shared, &s.commit_stats));
+		let cache = shared.borrow();
+		assert_eq!(cache.len(), COMMIT_STATS_CACHE_LIMIT);
+		assert!(!cache.contains_key(&oid0), "oldest entry evicted once cap reached");
+		assert_eq!(
+			cache.get(&oid_last),
+			Some(CommitStat {
+				files:     1,
+				additions: u32::try_from(COMMIT_STATS_CACHE_LIMIT).unwrap_or(u32::MAX),
+				deletions: 0,
+			})
+		);
 	}
 }

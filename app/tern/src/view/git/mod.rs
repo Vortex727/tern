@@ -313,6 +313,7 @@ pub(in crate::view) static FACTORY: super::block::Factory = super::block::Factor
 	},
 	sync:    None,
 	detach:  Some(|app, id| {
+		graph::close_author_popover(app, id);
 		if let Some(ending) = app.stage.registered::<GitView>(id).and_then(review::ending) {
 			review::end(app, ending);
 		}
@@ -642,6 +643,7 @@ fn retarget(app: &mut Tern, id: u64) {
 	let Some(body) = app.ui.parent(old) else {
 		return;
 	};
+	graph::close_author_popover(app, id);
 	app.ui.remove(old);
 	let fresh = mount_block(&mut app.ui, body, id, want);
 	// First in the body: the cards and the veil stack over it.

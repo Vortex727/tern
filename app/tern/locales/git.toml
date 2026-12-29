@@ -23492,6 +23492,51 @@ vi = "{value} và {count} mục khác"
 zh-Hans = "{value} 等，另有 {count} 项"
 zh-Hant = "{value} 等，另有 {count} 項"
 
+[git.graph.changes]
+en = "Changes"
+
+[git.graph.columns]
+en = "Columns"
+
+[git.graph.column_settings]
+en = "Column settings"
+
+[git.graph.reset_column_widths]
+en = "Reset column widths"
+
+[git.graph.reset_column_order]
+en = "Reset column order"
+
+[git.graph.git_preferences]
+en = "Git preferences…"
+
+[git.graph.loading_changes]
+en = "Loading commit change statistics"
+
+[git.graph.changes_summary]
+en = "{files} files changed, +{additions} / -{deletions}"
+
+[git.graph.filter_by_author]
+en = "Filter by author"
+
+[git.graph.filter_authors]
+en = "Filter authors…"
+
+[git.graph.clear_filter]
+en = "Clear"
+
+[git.graph.no_matching_authors]
+en = "No matching authors"
+
+[git.graph.filter_matching_commits]
+en = "Filter matching commits"
+
+[git.graph.show_all_commits]
+en = "Show all commits"
+
+[git.graph.no_filtered_commits]
+en = "No commits match the active filter"
+
 [git.inspector.close_esc]
 en = "Close  Esc"
 ar = "إغلاق  Esc"

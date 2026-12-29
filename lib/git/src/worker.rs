@@ -113,6 +113,12 @@ pub enum Job {
 		/// Git's `<rev>:<repo-relative path>` (`:0:<path>`: the index).
 		spec: String,
 	},
+	/// Per-commit diffstats (`files`, `additions`, `deletions`) for the
+	/// graph's `Changes` column, answered by [`Event::CommitStats`].
+	CommitStats {
+		/// Commit ids to measure.
+		ids: Vec<Oid>,
+	},
 }
 
 /// What AI staging judges ([`Job::StageUnits`]): the units of the unstaged
@@ -212,6 +218,8 @@ pub enum Event {
 		/// What it holds.
 		blob: crate::asset::Blob,
 	},
+	/// Per-commit diffstats ([`Job::CommitStats`]).
+	CommitStats(Vec<(Oid, crate::graph::CommitStat)>),
 }
 
 /// The answer to a [`Job::Peek`].
