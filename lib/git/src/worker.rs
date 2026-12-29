@@ -19,9 +19,10 @@ pub use runner::Worker;
 
 use crate::{
 	GitConfig, ai_stage,
+	blame::BlameFile,
 	model::{
-		Commit, CommitDetail, DiffDoc, DiffRequest, FileDoc, Oid, Operation, RangeDetail, RepoPrefs,
-		ReviewDetail, ReviewSource, Scope, Snapshot, Update, Working,
+		Change, Commit, CommitDetail, DiffDoc, DiffRequest, FileDoc, Oid, Operation, RangeDetail,
+		RepoPrefs, Rev, ReviewDetail, ReviewSource, Scope, Snapshot, Update, Working,
 	},
 	ops::{Op, Outcome},
 };
@@ -82,6 +83,13 @@ pub enum Job {
 	FileHistory {
 		/// Path.
 		path: String,
+	},
+	/// Per-line blame for a file at a revision.
+	Blame {
+		/// Path.
+		path: String,
+		/// Revision to blame.
+		rev:  Rev,
 	},
 	/// Unified patch text for the AI prompts.
 	Patch {
@@ -166,9 +174,24 @@ pub enum Event {
 	/// A file's history.
 	FileHistory {
 		/// The file.
-		path:    String,
+		path:     String,
 		/// Newest first.
-		commits: Vec<Commit>,
+		commits:  Vec<Commit>,
+		/// Per-commit file change kind (parallel to `commits`).
+		#[serde(default)]
+		changes:  Vec<Option<Change>>,
+		/// Older commits remain beyond the loaded window.
+		#[serde(default)]
+		has_more: bool,
+	},
+	/// Per-line blame for a file at a revision.
+	Blame {
+		/// The file.
+		path:  String,
+		/// Revision blamed.
+		rev:   Rev,
+		/// Parsed blame entries.
+		blame: Box<BlameFile>,
 	},
 	/// Patch text.
 	Patch {

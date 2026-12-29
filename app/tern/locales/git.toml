@@ -47656,3 +47656,24 @@ ur = "حذف کریں…"
 vi = "Xóa…"
 zh-Hans = "删除…"
 zh-Hant = "刪除…"
+
+[git.diff_head.blame]
+en = "Show or hide inline blame column"
+
+[git.diff.view_on_graph]
+en = "View {sha} on graph"
+
+[git.diff.end_of_history]
+en = "End of history"
+
+[git.diff.uncommitted]
+en = "Uncommitted"
+
+[git.diff.you]
+en = "You"
+
+[git.palette.show_blame]
+en = "Show blame"
+
+[git.palette.hide_blame]
+en = "Hide blame"

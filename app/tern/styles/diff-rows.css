@@ -53,6 +53,109 @@
 			display: inline-block;
 			white-space: pre;
 		}
+		/* inline git blame gutter: square cell matching full-bleed diff rows,
+	   with a softened semantic recency tint ramp (h0..h4) or local indicator */
+		.kd-bl {
+			display: flex;
+			align-items: center;
+			gap: calc(6px * var(--tn-zoom, 1));
+			width: calc(184px * var(--tn-zoom, 1));
+			height: 100%;
+			flex: none;
+			padding: 0 calc(8px * var(--tn-zoom, 1));
+			box-sizing: border-box;
+			font: 400 calc(11px * var(--tn-zoom, 1)) / 1 var(--sans);
+			font-variant-numeric: tabular-nums;
+			color: var(--t3);
+			background: transparent;
+			box-shadow: inset -1px 0 0 var(--l1);
+			user-select: none;
+			overflow: hidden;
+			text-align: left;
+			&.h0 {
+				background: transparent;
+			}
+			&.h1 {
+				background: var(--fill-1);
+			}
+			&.h2 {
+				background: var(--fill-2);
+			}
+			&.h3 {
+				background: var(--fill-3);
+				.kd-bl-sha {
+					color: var(--accent-ink);
+				}
+			}
+			&.h4 {
+				background: var(--accent-tint);
+				.kd-bl-sha {
+					color: var(--accent-ink);
+				}
+			}
+			&.local {
+				color: var(--ok-ink);
+				background: var(--ok-tint);
+				:is(.kd-bl-au, .kd-bl-dt) {
+					color: var(--ok-ink);
+				}
+			}
+			&.cont {
+				color: transparent;
+			}
+			&.empty {
+				pointer-events: none;
+			}
+		}
+		button.kd-bl {
+			cursor: pointer;
+			transition:
+				background-color 0.12s var(--ease),
+				color 0.12s var(--ease);
+			&:hover {
+				background: var(--fill-2);
+				color: var(--t1);
+				transition: none;
+				.kd-bl-sha {
+					color: var(--accent-ink);
+				}
+			}
+			&.h2:hover {
+				background: var(--fill-3);
+			}
+			&.h3:hover {
+				background: var(--fill-4);
+			}
+			&.h4:hover {
+				background: var(--accent-tint-strong);
+			}
+		}
+		.kd-bl-sha {
+			flex: none;
+			color: var(--t3);
+			font-weight: 500;
+		}
+		.kd-bl-au {
+			flex: 1;
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+			color: var(--t2);
+		}
+		.kd-bl-dt {
+			flex: none;
+			color: var(--t3);
+		}
+		.kd-r.sp .kd-bl {
+			width: calc(108px * var(--tn-zoom, 1));
+			max-width: calc(108px * var(--tn-zoom, 1));
+			gap: calc(4px * var(--tn-zoom, 1));
+			padding: 0 calc(6px * var(--tn-zoom, 1));
+			.kd-bl-sha {
+				display: none;
+			}
+		}
 		/* a line's number, sign and code thicken with the terminal's Thicken text;
 	   hunk heads and fold rows are chrome. Rows keep their own metrics
 	   (--kd-fs), so no cell width */
@@ -238,6 +341,9 @@
 			/* three buttons and their gaps, where one gutter is narrower */
 			min-width: calc(84px * var(--tn-zoom, 1));
 		}
+		.kd-view.blame:not(.split) .kd-r.gp .kd-gx {
+			margin-left: calc(184px * var(--tn-zoom, 1));
+		}
 		.kd-xb {
 			display: flex;
 			align-items: center;
@@ -348,6 +454,12 @@
 			.kd-ca {
 				left: var(--kd-gw, 44px);
 			}
+		}
+		.kd-view.blame:not(.split) .kd-ca {
+			left: calc(var(--kd-gw, 44px) * 2 + 184px * var(--tn-zoom, 1));
+		}
+		.kd-view.blame.split .kd-h.n .kd-ca {
+			left: calc(var(--kd-gw, 44px) + 108px * var(--tn-zoom, 1));
 		}
 		.kd-r:hover > .kd-ca,
 		.kd-h:hover > .kd-ca {

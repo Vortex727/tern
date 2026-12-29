@@ -319,6 +319,7 @@ mod tests {
 			Job::File(DiffRequest { scope: Scope::Staged, ..request() }),
 			Job::WholeSides(DiffRequest { scope: Scope::Staged, ..request() }),
 			Job::FileHistory { path: "x".into() },
+			Job::Blame { path: "x".into(), rev: Rev::Commit("a".into()) },
 			Job::Patch { scope: Scope::Commit("d".into()), agents: true },
 			Job::HeadMessage,
 			Job::RepoPrefs,
@@ -415,6 +416,32 @@ mod tests {
 			Event::Diff(Box::new(doc)),
 			Event::File(Box::new(file.clone())),
 			Event::WholeSides(Box::new(file)),
+			Event::FileHistory {
+				path:     "x".into(),
+				commits:  Vec::new(),
+				changes:  vec![Some(Change::Modified)],
+				has_more: true,
+			},
+			Event::Blame {
+				path:  "x".into(),
+				rev:   Rev::Worktree,
+				blame: Box::new(crate::blame::BlameFile {
+					commits:     vec![crate::blame::BlameCommit {
+						sha:         "a".repeat(40),
+						author:      "Ada".into(),
+						author_mail: "ada@example.com".into(),
+						author_time: 1_700_000_000,
+						summary:     "init".into(),
+						uncommitted: false,
+					}],
+					lines:       vec![crate::blame::BlameLine {
+						commit_idx: 0,
+						orig_line:  1,
+						final_line: 1,
+					}],
+					time_bounds: Some((1_700_000_000, 1_700_000_000)),
+				}),
+			},
 			Event::Done { op: op(), result: Err("nope".into()) },
 			Event::Done {
 				op:     Op::Stage(vec!["a".into()]),
@@ -486,5 +513,17 @@ mod tests {
 		// An older host's image side: its picture's bytes.
 		let json = r#"{"Image":{"picture":{"width":1,"height":1,"svg":false,"bytes":"YQBi"},"size":3,"lfs":null}}"#;
 		assert_eq!(serde_json::from_str::<Side>(json).expect("parse"), media);
+	}
+
+	#[test]
+	fn legacy_file_history_event_omitting_changes_and_has_more() {
+		let json = r#"{"FileHistory":{"path":"src/a.rs","commits":[]}}"#;
+		let event: Event = serde_json::from_str(json).expect("parse legacy FileHistory");
+		assert_eq!(event, Event::FileHistory {
+			path:     "src/a.rs".into(),
+			commits:  Vec::new(),
+			changes:  Vec::new(),
+			has_more: false,
+		});
 	}
 }

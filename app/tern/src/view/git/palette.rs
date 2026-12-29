@@ -143,6 +143,8 @@ pub enum Action {
 	CycleWhitespace,
 	/// Show a Markdown diff rendered, or its source lines again.
 	ToggleRendered,
+	/// Show or hide inline git blame in the diff / file / history surface.
+	ToggleBlame,
 	/// Reveal more unchanged lines around the current hunk.
 	ExpandContext,
 	/// Reveal every unchanged line, or fold them again.
@@ -390,17 +392,20 @@ pub struct Listed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenCtx {
 	/// Diff, file or history.
-	pub mode:     OpenMode,
+	pub mode:      OpenMode,
 	/// Working-tree side (`Some(true)` staged, `Some(false)` unstaged).
-	pub wip:      Option<bool>,
+	pub wip:       Option<bool>,
 	/// Rows are picked (line staging).
-	pub picked:   bool,
+	pub picked:    bool,
 	/// The diff has hunks to step through.
-	pub has_hunk: bool,
+	pub has_hunk:  bool,
 	/// The working-tree file can be edited (in a file block).
-	pub can_edit: bool,
+	pub can_edit:  bool,
 	/// A Markdown file's diff, which can show rendered.
-	pub markdown: bool,
+	pub markdown:  bool,
+	/// Inline blame is available for the open file (not media, binary, or
+	/// rendered Markdown).
+	pub can_blame: bool,
 }
 
 /// The focused repository, as the palette sees it.
@@ -447,6 +452,8 @@ pub struct Context<'a> {
 	pub repo:  Option<RepoCtx<'a>>,
 	/// Diffs render side by side.
 	pub split: bool,
+	/// Inline git blame is shown in the diff / file / history surface.
+	pub blame: bool,
 	/// File lists render as trees.
 	pub tree:  bool,
 	/// Unix seconds (for ages).
@@ -635,8 +642,21 @@ fn editor_items(ctx: &Context<'_>) -> Vec<Item> {
 		tr!("git.palette.file_history")
 	};
 	items.push(
-		Item::new(g, history, Icon::History, Action::ToggleHistory).keys("toggle file history log"),
+		Item::new(g, history, Icon::History, Action::ToggleHistory)
+			.kbd(GitKey::FileHistory)
+			.keys("toggle file history log"),
 	);
+	if open.can_blame {
+		let blame_label = if ctx.blame {
+			tr!("git.palette.hide_blame")
+		} else {
+			tr!("git.palette.show_blame")
+		};
+		items.push(
+			Item::new(g, blame_label, Icon::Commit, Action::ToggleBlame)
+				.keys("toggle git blame annotate author line"),
+		);
+	}
 	let find = if open.mode == OpenMode::File {
 		tr!("git.palette.find_in_file")
 	} else {
@@ -858,6 +878,7 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 		));
 		items.push(
 			Item::new(g, tr!("git.palette.file_history"), Icon::History, Action::ToggleHistory)
+				.kbd(GitKey::FileHistory)
 				.keys("toggle file history"),
 		);
 	}
@@ -1294,6 +1315,7 @@ pub fn rows(app: &Tern, scope: Scope, query: &str) -> Vec<Section> {
 	let ctx = Context {
 		repo:  repo.map(|(o, r)| repo_context(app, o, r)),
 		split: git.diff_split,
+		blame: git.diff_blame,
 		tree:  git.path_tree,
 		now:   super::fmt::now(),
 	};
@@ -1302,26 +1324,40 @@ pub fn rows(app: &Tern, scope: Scope, query: &str) -> Vec<Section> {
 
 /// The palette's view of repository `repo` at `origin`.
 fn repo_context<'a>(app: &Tern, origin: &Origin, repo: &'a RepoSession) -> RepoCtx<'a> {
-	let open = repo.open.as_ref().map(|o| OpenCtx {
-		mode:     o.mode,
-		wip:      match o.request.scope {
-			DiffScope::Staged => Some(true),
-			DiffScope::Unstaged => Some(false),
-			_ => None,
-		},
-		picked:   !o.rows.is_empty(),
-		has_hunk: if o.mode == OpenMode::File {
-			origin
-				.block
-				.and_then(|id| editor::counts(app, id))
-				.is_some_and(|(_, changes)| changes > 0)
-		} else {
-			o.doc.as_ref().is_some_and(|d| !d.hunks.is_empty())
-		},
-		can_edit: o.home == DiffScope::Unstaged
-			&& o.mode != OpenMode::History
-			&& editor::can_edit(app, origin, &o.request.path),
-		markdown: super::diff::rendered::renders(o),
+	let open = repo.open.as_ref().map(|o| {
+		let doc = o.diff();
+		let md_on = super::diff::rendered::on(app)
+			&& origin.block.map_or_else(
+				|| super::diff::rendered::renders(o),
+				|id| super::diff::rendered::offered(app, id),
+			);
+		let can_blame = !crate::view::phone::on(app)
+			&& doc.and_then(|d| d.assets.as_deref()).is_none()
+			&& !md_on
+			&& !doc.is_some_and(|d| d.binary)
+			&& !o.file.as_ref().is_some_and(|f| f.binary);
+		OpenCtx {
+			mode: o.mode,
+			wip: match o.request.scope {
+				DiffScope::Staged => Some(true),
+				DiffScope::Unstaged => Some(false),
+				_ => None,
+			},
+			picked: !o.rows.is_empty(),
+			has_hunk: if o.mode == OpenMode::File {
+				origin
+					.block
+					.and_then(|id| editor::counts(app, id))
+					.is_some_and(|(_, changes)| changes > 0)
+			} else {
+				doc.is_some_and(|d| !d.hunks.is_empty())
+			},
+			can_edit: o.home == DiffScope::Unstaged
+				&& o.mode != OpenMode::History
+				&& editor::can_edit(app, origin, &o.request.path),
+			markdown: super::diff::rendered::renders(o),
+			can_blame,
+		}
 	});
 	RepoCtx {
 		head: &repo.snap.head,
@@ -1345,7 +1381,7 @@ fn repo_context<'a>(app: &Tern, origin: &Origin, repo: &'a RepoSession) -> RepoC
 
 /// The file View diff / View file / File history open when no diff is
 /// open: the selected commit's first file, else the first changed file.
-fn context_file(repo: &RepoSession) -> Option<DiffRequest> {
+pub fn context_file(repo: &RepoSession) -> Option<DiffRequest> {
 	if let (Some(id), Some(detail)) = (repo.sel.commit(), &repo.detail)
 		&& detail.id == id
 		&& let Some(f) = detail.files.first()
@@ -1541,6 +1577,7 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 		Action::ToggleWrap => crate::view::diff::toggle_wrap(app),
 		Action::CycleWhitespace => in_block(app, origin, super::diff::cycle_whitespace),
 		Action::ToggleRendered => in_block(app, origin, super::diff::rendered::toggle),
+		Action::ToggleBlame => in_block(app, origin, super::diff::toggle_blame),
 		Action::ExpandContext => in_block(app, origin, super::diff::expand_context),
 		Action::AllContext => in_block(app, origin, super::diff::toggle_all_context),
 		Action::AiStage => {
@@ -1835,6 +1872,7 @@ mod tests {
 					here: true,
 				}),
 				split: false,
+				blame: false,
 				tree:  false,
 				now:   0,
 			}
@@ -1890,12 +1928,13 @@ mod tests {
 	fn editor_variant_leads_while_a_diff_is_open() {
 		let f = Fixture::new();
 		let open = OpenCtx {
-			mode:     OpenMode::Diff,
-			wip:      Some(false),
-			picked:   false,
-			has_hunk: true,
-			can_edit: true,
-			markdown: false,
+			mode:      OpenMode::Diff,
+			wip:       Some(false),
+			picked:    false,
+			has_hunk:  true,
+			can_edit:  true,
+			markdown:  false,
+			can_blame: true,
 		};
 		let ctx = f.ctx(Some(open));
 		let sections = search(&ctx, Scope::All, "");
@@ -2073,7 +2112,7 @@ mod tests {
 
 	#[test]
 	fn no_repository_keeps_clone_and_create_only() {
-		let ctx = Context { repo: None, split: false, tree: false, now: 0 };
+		let ctx = Context { repo: None, split: false, blame: false, tree: false, now: 0 };
 		let labels = all_labels(&ctx, Scope::All);
 		assert_eq!(labels, ["Clone repository…", "Create repository…"]);
 		assert!(search(&ctx, Scope::Git, "").is_empty());

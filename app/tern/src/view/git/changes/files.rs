@@ -1256,6 +1256,24 @@ fn toggle_folder(app: &mut Tern, sheet: Sheet, key: &str) {
 	relayout(app, sheet);
 }
 
+/// The file currently focused in a git file list (Changes tab or commit
+/// inspector), if any.
+pub fn focused_file(app: &Tern) -> Option<DiffRequest> {
+	let focused = app.ui.focused()?;
+	let data = app.ui.state::<SlotData>(focused)?;
+	let at = data.marks.cursor?;
+	let Item::File { entry, .. } = data.items.get(at)? else {
+		return None;
+	};
+	let file = data.entries.get(*entry)?;
+	Some(DiffRequest {
+		path:       file.path.clone(),
+		old_path:   file.old_path.clone(),
+		scope:      data.source.kind.scope(),
+		whitespace: Default::default(),
+	})
+}
+
 /// Switches every list between paths and a tree, persisting the choice.
 pub fn set_tree(app: &mut Tern, tree: bool) {
 	if app.session.settings.git.path_tree == tree {

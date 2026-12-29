@@ -106,6 +106,7 @@ const fn lane(job: &Job) -> Lane {
 		| Job::File(_)
 		| Job::WholeSides(_)
 		| Job::FileHistory { .. }
+		| Job::Blame { .. }
 		| Job::HeadMessage
 		| Job::Blob { .. } => Lane::Read,
 		Job::Open
@@ -120,8 +121,11 @@ const fn lane(job: &Job) -> Lane {
 
 /// The kind of a job only its newest queued instance matters for.
 fn superseding(job: &Job) -> Option<Discriminant<Job>> {
-	matches!(job, Job::Diff(_) | Job::Detail { .. } | Job::File(_) | Job::WholeSides(_))
-		.then(|| std::mem::discriminant(job))
+	matches!(
+		job,
+		Job::Diff(_) | Job::Detail { .. } | Job::File(_) | Job::WholeSides(_) | Job::Blame { .. }
+	)
+	.then(|| std::mem::discriminant(job))
 }
 
 /// The job queue shared with the thread.
@@ -246,6 +250,7 @@ const fn kind(job: &Job) -> &'static str {
 		Job::File(_) => "file",
 		Job::WholeSides(_) => "whole_sides",
 		Job::FileHistory { .. } => "file_history",
+		Job::Blame { .. } => "blame",
 		Job::Patch { .. } => "patch",
 		Job::HeadMessage => "head_message",
 		Job::RepoPrefs => "repo_prefs",
@@ -448,6 +453,7 @@ impl Runner {
 			Job::Refresh => return self.refresh(ticket),
 			Job::Op(op) => {
 				let result = ops::execute(repo, &op).map_err(|error| error.to_string());
+				crate::blame::shared_cache().invalidate_mutable(&repo.root);
 				self.emit(ticket, Event::Done { op, result });
 				return self.refresh(ticket);
 			},
@@ -474,9 +480,17 @@ impl Runner {
 			Job::WholeSides(request) => diff::whole_sides(repo, &request)
 				.map(|doc| Event::WholeSides(Box::new(doc)))
 				.map_err(|error| ("whole sides", error)),
-			Job::FileHistory { path } => read::file_history(repo, &path, FILE_HISTORY_LIMIT)
-				.map(|commits| Event::FileHistory { path, commits })
+			Job::FileHistory { path } => read::file_history_detail(repo, &path, FILE_HISTORY_LIMIT)
+				.map(|history| Event::FileHistory {
+					path,
+					commits: history.commits,
+					changes: history.changes,
+					has_more: history.has_more,
+				})
 				.map_err(|error| ("file history", error)),
+			Job::Blame { path, rev } => crate::blame::cached_blame_at(repo, &path, &rev)
+				.map(|blame| Event::Blame { path, rev, blame: Box::new((*blame).clone()) })
+				.map_err(|error| ("blame", error)),
 			Job::Patch { scope, agents } => read::patch(repo, &scope, PATCH_BYTES)
 				.map(|text| {
 					// One byte over the prompt's limit, so the prompt marks the cut.

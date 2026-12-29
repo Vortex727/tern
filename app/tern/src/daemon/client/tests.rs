@@ -1667,6 +1667,58 @@ fn a_daemon_too_old_to_read_previews_gets_none_and_the_preview_falls_back() {
 	assert!(engine.drain().is_empty(), "the daemon answers it");
 }
 
+/// Below [`super::super::wire::GIT_BLAME_LEVEL`] blame reads are refused
+/// locally without sending anything; from it on they go out, and a newer
+/// blame read evicts an older in-flight one so only the newest replays on
+/// reattach.
+#[test]
+fn git_link_gates_blame_by_wire_level_and_evicts_superseded_blame() {
+	use stencil_git::model::Rev;
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_BLAME_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	engine.submit(Job::Open);
+	sent.lock().clear();
+
+	let old_blame = engine.submit(Job::Blame { path: String::from("a.rs"), rev: Rev::Worktree });
+	let drained = engine.drain();
+	assert!(
+		matches!(&drained[..], [(t, Event::Failed { what, error })]
+			if *t == old_blame && what == "blame" && error.ends_with("to read git blame there.")),
+		"{drained:?}"
+	);
+	assert!(git_sent(&sent).is_empty(), "nothing goes out below GIT_BLAME_LEVEL");
+
+	shared.welcomed(0, super::super::wire::GIT_BLAME_LEVEL, None);
+	let first_blame = engine.submit(Job::Blame { path: String::from("a.rs"), rev: Rev::Worktree });
+	let second_blame = engine.submit(Job::Blame { path: String::from("b.rs"), rev: Rev::Worktree });
+	assert_ne!(first_blame, second_blame);
+
+	let sent2 = Arc::new(Mutex::new(Vec::new()));
+	let shared2 = Arc::new(Shared::new(Recorder(Arc::clone(&sent2))));
+	shared2.welcomed(0, super::super::wire::GIT_BLAME_LEVEL, None);
+	assert!(link.reattach(&Client::from_shared(Arc::clone(&shared2))));
+	let replayed = git_sent(&sent2);
+	let blames: Vec<_> = replayed
+		.iter()
+		.filter(|r| matches!(r, GitRequest::Job { job: Job::Blame { .. }, .. }))
+		.collect();
+	assert_eq!(blames.len(), 1, "only newest blame should replay: {replayed:?}");
+	assert!(
+		matches!(
+			blames[0],
+			GitRequest::Job { ticket, job: Job::Blame { path, .. } }
+				if *ticket == second_blame && path == "b.rs"
+		),
+		"{blames:?}"
+	);
+}
+
 /// Avatar asks go out once each, are asked again after a reconnect
 /// until their picture arrived, and a create in flight fails when the
 /// link drops (it is never asked again).

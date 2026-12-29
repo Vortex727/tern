@@ -25,6 +25,7 @@ enum HeadAction {
 	ToggleScope(bool),
 	ToggleWrap,
 	ToggleRendered,
+	ToggleBlame,
 	CycleWs,
 	SetSplit(bool),
 	SetImageSplit(bool),
@@ -59,6 +60,7 @@ pub(super) fn install(doc: &mut Document, root: NodeId, id: u64) {
 			},
 			HeadAction::ToggleWrap => diff::toggle_wrap(app),
 			HeadAction::ToggleRendered => super::rendered::toggle(app, id),
+			HeadAction::ToggleBlame => toggle_blame(app, id),
 			HeadAction::CycleWs => cycle_whitespace(app, id),
 			HeadAction::SetSplit(split) => diff::set_split(app, split),
 			HeadAction::SetImageSplit(split) => set_image_split(app, id, split),
@@ -253,6 +255,11 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let ws_title = tr!("git.diff_head.whitespace_value_b", value = ws.label());
 	let formatting = ws == Whitespace::IgnoreFormatting;
 	let here_ext = cfg!(desktop) && menus::here(&origin);
+	let blame_offered = kind.is_none()
+		&& !md_on
+		&& !doc.is_some_and(|d| d.binary)
+		&& !open.file.as_ref().is_some_and(|f| f.binary);
+	let blame_on = app.session.settings.git.diff_blame;
 
 	ui!(patch &mut app.ui, w =>
 		<div>
@@ -360,6 +367,15 @@ pub fn sync(app: &mut Tern, id: u64) {
 						aria-label={tr!("git.diff_head.rendered_markdown")}
 						on:click={HeadAction::ToggleRendered}>
 						<i:eye/>
+					</button>
+				}
+				if blame_offered {
+					<button class="kd-chip kd-blame" class:on={blame_on}
+						aria-pressed={if blame_on { "true" } else { "false" }}
+						title={tr!("git.diff_head.blame")}
+						aria-label={tr!("git.diff_head.blame")}
+						on:click={HeadAction::ToggleBlame}>
+						<i:commit/>
 					</button>
 				}
 				if file_mode {
@@ -558,6 +574,20 @@ pub fn cycle_whitespace(app: &mut Tern, _id: u64) {
 	let settings = &mut app.session.settings.git;
 	settings.diff_whitespace = settings.diff_whitespace.next();
 	app.session.save_settings();
+	app.render();
+}
+
+/// Toggles inline git blame in the diff / file / history surface (persisted).
+pub fn toggle_blame(app: &mut Tern, id: u64) {
+	let on = {
+		let settings = &mut app.session.settings.git;
+		settings.diff_blame = !settings.diff_blame;
+		settings.diff_blame
+	};
+	app.session.save_settings();
+	if on && !crate::view::phone::on(app) {
+		git::with_repo(app, id, |repo, _| repo.load_blame());
+	}
 	app.render();
 }
 

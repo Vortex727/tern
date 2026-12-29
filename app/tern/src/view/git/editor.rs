@@ -20,11 +20,11 @@
 //! actions ([`EditorAction`], [`CodeAction`]) are wired directly onto the
 //! mounted [`FileHandle`] root.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use serde_json::{Value, json};
 use stencil_code::{
-	CodeAction, Document, FileMeta, Kind, MenuContext, Mode,
+	BlameEntry, CodeAction, Document, FileMeta, Kind, MenuContext, Mode,
 	git::{self as code_git, Bases},
 };
 use stencil_editor::{
@@ -32,6 +32,7 @@ use stencil_editor::{
 	Position, Prefs, Status, context_command,
 };
 use stencil_git::{
+	blame::BlameFile,
 	model::{Change, FileBases, FileDoc, Rev, short},
 	notes::Level,
 	ops::Op,
@@ -63,6 +64,8 @@ pub struct Editors {
 	source: Rc<RefCell<Option<Document>>>,
 	/// The [`FileDoc`] the shown document was made from.
 	file:   Option<Rc<FileDoc>>,
+	/// The [`BlameFile`] currently pushed into `view` (while blame is on).
+	blame:  Option<Arc<BlameFile>>,
 	/// The read-only hint was shown for this file.
 	told:   Option<String>,
 	/// What the minimap and the column header last showed.
@@ -199,6 +202,11 @@ pub fn show_file(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 					crate::view::defer(doc, move |app| refused(app, id));
 					true
 				},
+				CodeAction::OpenCommit(sha) => {
+					let sha = sha.clone();
+					crate::view::defer(doc, move |app| open_commit(app, id, &sha));
+					true
+				},
 				_ => false,
 			});
 			handle
@@ -275,7 +283,90 @@ pub fn show_file(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 		}
 	}
 	status(app, id);
+	sync_blame(app, id, file);
 	marks(app, id);
+}
+
+/// Pushes or clears per-line git blame on block `id`'s shown file view.
+fn sync_blame(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
+	let want_blame = !crate::view::phone::on(app) && app.session.settings.git.diff_blame;
+	let loaded = want_blame
+		.then(|| {
+			super::repo(app, id)
+				.and_then(|r| r.open.as_ref())
+				.filter(|o| o.request.path == file.path)
+				.and_then(|o| o.blame.as_ref())
+				.filter(|(rev, _)| *rev == file.rev)
+				.map(|(_, blame)| Arc::clone(blame))
+		})
+		.flatten();
+	let Some((ui, editor)) = split(app, id) else {
+		return;
+	};
+	let Some(view) = editor.view.filter(|_| editor.shows) else {
+		return;
+	};
+	match loaded {
+		Some(blame) => {
+			if editor
+				.blame
+				.as_ref()
+				.is_some_and(|cur| Arc::ptr_eq(cur, &blame))
+			{
+				return;
+			}
+			let mut local: Option<(Rc<str>, Rc<str>, Rc<str>)> = None;
+			let interned: Vec<BlameEntry> = blame
+				.commits
+				.iter()
+				.map(|c| {
+					if c.uncommitted {
+						let (empty, author, summary) = local.get_or_insert_with(|| {
+							(
+								Rc::from(""),
+								Rc::from(tr!("git.diff.you").as_ref()),
+								Rc::from(tr!("git.diff.uncommitted").as_ref()),
+							)
+						});
+						BlameEntry {
+							sha:         Rc::clone(empty),
+							author:      Rc::clone(author),
+							author_mail: Rc::clone(empty),
+							author_time: c.author_time,
+							summary:     Rc::clone(summary),
+							uncommitted: true,
+						}
+					} else {
+						BlameEntry {
+							sha:         Rc::from(c.sha.as_str()),
+							author:      Rc::from(c.author.as_str()),
+							author_mail: Rc::from(c.author_mail.as_str()),
+							author_time: c.author_time,
+							summary:     Rc::from(c.summary.as_str()),
+							uncommitted: false,
+						}
+					}
+				})
+				.collect();
+			let entries: Vec<BlameEntry> = blame
+				.lines
+				.iter()
+				.filter_map(|line| interned.get(line.commit_idx as usize).cloned())
+				.collect();
+			editor.blame = Some(blame);
+			view.with_view(ui, |ui, v| v.set_blame(ui, entries));
+		},
+		None => {
+			if editor.blame.take().is_some() {
+				view.with_view(ui, |ui, v| v.set_blame(ui, Vec::new()));
+			}
+		},
+	}
+}
+
+/// Jumps from a blame entry in block `id`'s file view to `sha` in the graph.
+fn open_commit(app: &mut Tern, id: u64, sha: &str) {
+	diff::jump_to_commit(app, id, sha);
 }
 
 /// Forgets what block `id`'s column header and minimap show (they were
@@ -301,6 +392,7 @@ pub fn hide(app: &mut Tern, id: u64) {
 	editor.shows = false;
 	*editor.source.borrow_mut() = None;
 	editor.file = None;
+	editor.blame = None;
 	editor.marks = None;
 }
 
@@ -315,6 +407,7 @@ fn switch(app: &mut Tern, id: u64, keep: Option<Position>) {
 	};
 	let was = editor.shows;
 	editor.shows = true;
+	editor.blame = None;
 	editor.marks = None;
 	view.with(ui, |ui, v, doc| {
 		if was {
@@ -382,6 +475,7 @@ fn tracked(app: &Tern, id: u64, path: &str) -> bool {
 fn prefs(app: &Tern) -> Prefs {
 	let settings = &app.session.settings;
 	let cursor = &settings.cursor;
+	let blame = !crate::view::phone::on(app) && settings.git.diff_blame;
 	Prefs {
 		font: diff::font(app),
 		line_height: LINE_HEIGHT,
@@ -389,6 +483,8 @@ fn prefs(app: &Tern) -> Prefs {
 		line_numbers: true,
 		sticky_scroll: settings.files.sticky_scroll,
 		font_ligatures: settings.files.font_ligatures,
+		blame_inline: blame,
+		blame_gutter: blame,
 		cursor: cursor.style(cursor.editors),
 		ime: settings.editor_ime,
 		vim_mode: false,

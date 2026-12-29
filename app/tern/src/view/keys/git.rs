@@ -73,7 +73,22 @@ pub fn applies(app: &Tern, key: GitKey) -> bool {
 		GitKey::Undo | GitKey::Redo | GitKey::Back | GitKey::Forward => {
 			repo.is_some() && !typing(app)
 		},
-		GitKey::NextCommit | GitKey::PrevCommit => graph && repo.is_some() && open.is_none(),
+		GitKey::NextCommit | GitKey::PrevCommit => {
+			(graph && repo.is_some() && open.is_none())
+				|| (in_block
+					&& !typing(app)
+					&& open.is_some_and(|o| {
+						o.mode == OpenMode::History && o.history.as_ref().is_some_and(|h| !h.is_empty())
+					}))
+		},
+		GitKey::FileHistory => {
+			!typing(app)
+				&& repo.is_some_and(|r| {
+					open.is_some()
+						|| changes::files::focused_file(app).is_some()
+						|| git::palette::context_file(r).is_some()
+				})
+		},
 		GitKey::NextLine | GitKey::PrevLine => {
 			reviewing && open.is_some_and(|o| o.mode == OpenMode::Diff)
 		},
@@ -142,6 +157,7 @@ pub fn run(app: &mut Tern, key: GitKey) {
 		GitKey::Composer => changes::focus_composer(app, &origin),
 		GitKey::Refresh => app.session.repos.reload(&origin.root),
 		GitKey::FilterRefs => refs::focus_filter(app),
+		GitKey::FileHistory => open_file_history(app, &origin),
 		GitKey::NextHunk => in_block(app, &origin, |app, id| diff::hunk(app, id, 1)),
 		GitKey::PrevHunk => in_block(app, &origin, |app, id| diff::hunk(app, id, -1)),
 		GitKey::NextLine => in_block(app, &origin, |app, id| review::step_line(app, id, 1)),
@@ -208,11 +224,65 @@ fn find(app: &mut Tern, origin: &Origin) {
 	}
 }
 
-/// Moves the commit selection (no diff open).
+/// Moves the commit selection (no diff open) or steps File History commits
+/// when History mode is active.
 fn step(app: &mut Tern, origin: &Origin, delta: isize) {
-	app.session
-		.repos
-		.with(&origin.root, |repo, _| repo.step(delta));
+	app.session.repos.with(&origin.root, |repo, _| {
+		if repo
+			.open
+			.as_ref()
+			.is_some_and(|o| o.mode == OpenMode::History)
+		{
+			repo.step_history(delta);
+		} else {
+			repo.step(delta);
+		}
+	});
+}
+
+/// ⌘⇧H / Ctrl+Shift+H: opens File History for the active or focused file
+/// (toggling back to Diff if already in History mode for that file).
+fn open_file_history(app: &mut Tern, origin: &Origin) {
+	let focused = changes::files::focused_file(app);
+	let open = app.session.repos.get(&origin.root).and_then(|r| {
+		r.open
+			.as_ref()
+			.map(|o| (o.mode, o.request.path.clone(), o.home.clone()))
+	});
+	if let Some((mode, path, home)) = open
+		&& focused
+			.as_ref()
+			.is_none_or(|f| f.path == path && f.scope == home)
+	{
+		let next = if mode == OpenMode::History {
+			OpenMode::Diff
+		} else {
+			OpenMode::History
+		};
+		in_block(app, origin, |app, id| {
+			git::with_repo(app, id, |repo, _| repo.set_mode(next));
+		});
+		return;
+	}
+	let request = focused.or_else(|| {
+		app.session
+			.repos
+			.get(&origin.root)
+			.and_then(git::palette::context_file)
+	});
+	let Some(mut request) = request else {
+		return;
+	};
+	let wip = matches!(request.scope, Scope::Staged | Scope::Unstaged);
+	in_block(app, origin, |app, id| {
+		git::with_repo(app, id, |repo, _| {
+			if wip && repo.sel != Selection::Wip {
+				repo.select_wip();
+			}
+			request.whitespace = repo.whitespace;
+			repo.open_file(request, OpenMode::History);
+		});
+	});
 }
 
 /// Space: opens the peek for the selected commit under its graph row, or

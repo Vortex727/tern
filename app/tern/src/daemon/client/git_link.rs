@@ -113,6 +113,11 @@ impl GitTrack {
 				let what = std::borrow::Cow::Borrowed("review");
 				Some(Event::Failed { what, error })
 			},
+			Job::Blame { .. } if !runs(Shared::runs_git_blame) => {
+				let error = git_too_old(&self.host, "read git blame there");
+				let what = std::borrow::Cow::Borrowed("blame");
+				Some(Event::Failed { what, error })
+			},
 			_ => None,
 		}
 	}
@@ -130,13 +135,18 @@ impl GitTrack {
 
 impl GitTrackState {
 	/// Notes read `job` in flight under `ticket`; a newer diff, detail,
-	/// file or whole-sides read replaces the older one (the engine drops it
-	/// unanswered), and a newer refresh the older ones (the engine answers
+	/// file, whole-sides or blame read replaces the older one (the engine drops
+	/// it unanswered), and a newer refresh the older ones (the engine answers
 	/// only the newest of those queued together, and the newest reads what
 	/// an older one would).
 	fn read(&mut self, ticket: u64, job: &Job) {
 		match job {
-			Job::Diff(_) | Job::Detail { .. } | Job::File(_) | Job::WholeSides(_) | Job::Refresh => {
+			Job::Diff(_)
+			| Job::Detail { .. }
+			| Job::File(_)
+			| Job::WholeSides(_)
+			| Job::Blame { .. }
+			| Job::Refresh => {
 				let kind = std::mem::discriminant(job);
 				self
 					.reads

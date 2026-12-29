@@ -49,6 +49,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
 		"phone_diff_split",
 		"diff_image_split",
 		"diff_markdown_rendered",
+		"diff_blame",
 		"diff_whitespace",
 	]),
 	("sqlite", &[

@@ -59,7 +59,7 @@ pub use self::{
 		toggle_all_context,
 	},
 	comments::{comment, target},
-	head::{cycle_whitespace, hunk, step_file},
+	head::{cycle_whitespace, hunk, step_file, toggle_blame},
 	sheets::{files_sheet, view_sheet},
 	snippet::DiffSnippet,
 };
@@ -112,6 +112,10 @@ impl Nodes {
 
 	fn history(self, ui: &Document) -> NodeId {
 		child(ui, child(ui, self.body(ui), "kd-hist"), "kd-hscr")
+	}
+
+	fn history_head(self, ui: &Document) -> NodeId {
+		child(ui, child(ui, self.body(ui), "kd-hist"), "kd-hist-h")
 	}
 }
 
@@ -191,7 +195,7 @@ pub fn mount(app: &mut Tern, id: u64) {
 			<div class="kd-file-notes"/>
 			<div class="kd-body">
 				<aside class="kd-hist">
-					<div class="kd-hist-h">{tr!("git.diff.history")}</div>
+					<div class="kd-hist-h"/>
 					<div class="kd-hscr"/>
 				</aside>
 				<div ref={&mut view} class="kd-view">
@@ -591,6 +595,40 @@ pub fn open_search(app: &mut Tern, id: u64) {
 		app.ui.set_input_value(input, &query);
 	}
 	app.ui.focus(input);
+}
+
+/// Jumps from block `id`'s diff, file, or history view to commit `sha` on the
+/// repository's graph.
+///
+/// In a review block (which has no graph), reveals and focuses a non-review git
+/// block on the same repository and jumps there.
+pub fn jump_to_commit(app: &mut Tern, id: u64, sha: &str) {
+	if sha.is_empty() {
+		return;
+	}
+	if super::review::is(app, id) {
+		let Some(place) = super::root(app, id) else {
+			return;
+		};
+		if let Some(git_id) = super::reveal(app, &place) {
+			if app.session.glimpse().is_some_and(|g| g.pane == id) {
+				app.session
+					.keep_glimpse(crate::session::file::Where::Default);
+			}
+			app.session.focus(git_id);
+			app.session.repos.with(&place, |repo, _| {
+				repo.close_file();
+				repo.jump(sha);
+			});
+			app.render();
+		}
+		return;
+	}
+	super::with_repo(app, id, |repo, _| {
+		repo.close_file();
+		repo.jump(sha);
+	});
+	app.render();
 }
 
 /// The open file of block `id`'s repository.

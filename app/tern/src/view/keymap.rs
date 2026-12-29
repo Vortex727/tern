@@ -236,6 +236,8 @@ pub enum GitKey {
 	Refresh,
 	/// The Refs tab's filter.
 	FilterRefs,
+	/// Open or toggle File History for the active file.
+	FileHistory,
 	/// The next hunk (the whole file: change) of the open diff.
 	NextHunk,
 	/// The previous hunk of the open diff.
@@ -578,6 +580,7 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("pc:ctrl+alt+shift+space", Action::Run(Command::FindPane)),
 	("apple:ctrl+alt+cmd+r", Action::Run(Command::ShowRunning)),
 	("pc:ctrl+alt+shift+d", Action::Run(Command::ShowRunning)),
+	("pc:ctrl+shift+h", Action::Git(GitKey::FileHistory)),
 	("pc:ctrl+shift+h", Action::Run(Command::OpenScrollback)),
 	("apple:ctrl+cmd+h", Action::Run(Command::SwitchHost)),
 	("pc:ctrl+shift+j", Action::Run(Command::SwitchHost)),
@@ -866,6 +869,7 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	// chord there): Ctrl+Alt+Shift+F searches the project.
 	("apple:shift+cmd+f", Action::Run(Command::SearchProject)),
 	("pc:ctrl+alt+shift+f", Action::Run(Command::SearchProject)),
+	("apple:shift+cmd+h", Action::Git(GitKey::FileHistory)),
 	("apple:shift+cmd+h", Action::Run(Command::ReplaceInProject)),
 	("pc:ctrl+alt+shift+h", Action::Run(Command::ReplaceInProject)),
 	("alt+shift+f", Action::Run(Command::FormatDocument)),
@@ -1249,6 +1253,7 @@ impl Keymap {
 								| Action::Canvas(_)
 								| Action::Disasm(_)
 								| Action::Browser(_)
+								| Action::Git(_)
 						) && !actions.contains(a)
 					})
 					.cloned()
@@ -3701,6 +3706,24 @@ mod tests {
 			} else {
 				assert!(ghostty.keys(&Action::Run(Command::Paste)).next().is_none());
 			}
+		}
+	}
+
+	#[test]
+	fn kitty_preset_preserves_git_file_history_on_pc() {
+		for keyboard in [Keyboard::Windows, Keyboard::Linux] {
+			let kitty = Keymap::on(
+				keyboard,
+				&preset(KeymapPreset::Kitty, DEFAULT_PREFIX),
+				&PluginKeys::default(),
+			)
+			.0;
+			let chord = keybind_keys(keyboard, "ctrl+shift+h").expect("ctrl+shift+h");
+			assert_eq!(
+				kitty.get(&chord),
+				[Action::Git(GitKey::FileHistory), Action::Run(Command::OpenScrollback)],
+				"{keyboard:?}"
+			);
 		}
 	}
 

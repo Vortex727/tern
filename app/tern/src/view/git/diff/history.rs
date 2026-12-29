@@ -4,10 +4,12 @@
 use std::{rc::Rc, time::Duration};
 
 use stencil_git::{
-	model::{Commit, short},
+	model::{Change, Commit, short},
 	repo::OpenMode,
 };
+use stencil_i18n::tr;
 use stencil_ui::{Document, Items, NodeId, ScrollBehavior, Tag, css::Length, ui};
+use tern_icons::Icon;
 
 use super::{nodes, open, split, surface};
 use crate::view::{
@@ -18,9 +20,33 @@ use crate::view::{
 #[derive(Clone)]
 struct PickHistoryCommit(u64, String);
 
+#[derive(Clone)]
+struct ViewOnGraph(u64, String);
+
+/// Patches the history header with the title and a `View <sha> on graph`
+/// button when a commit is picked.
+fn patch_head(doc: &mut Document, head: NodeId, id: u64, picked: Option<&str>) {
+	ui!(patch doc, head =>
+		<div class="kd-hist-h">
+			<span class="kd-hist-t">{tr!("git.diff.history")}</span>
+			if let Some(sha) = picked {
+				<button class="kd-hist-jump" on:click={ViewOnGraph(id, sha.to_owned())}>
+					<i:commit/>
+					<span>{tr!("git.diff.view_on_graph", sha = short(sha))}</span>
+				</button>
+			}
+		</div>
+	);
+}
+
 /// The virtual rows and their callbacks belong to one commit list. Replacing
 /// its source retires that slot, including any rows held outside the window.
-fn patch_list(doc: &mut Document, scroll: NodeId, shown: Shown) -> Option<NodeId> {
+fn patch_list(
+	doc: &mut Document,
+	scroll: NodeId,
+	shown: Shown,
+	end_sentinel: bool,
+) -> Option<NodeId> {
 	let source = match shown {
 		Shown::List(key) => Some(key),
 		Shown::Skeleton | Shown::Nothing => None,
@@ -30,6 +56,9 @@ fn patch_list(doc: &mut Document, scroll: NodeId, shown: Shown) -> Option<NodeId
 		<div class="kd-hscr">
 			for key in source.into_iter(), key = key {
 				<div ref={&mut list} class="kd-hlist"/>
+			}
+			if end_sentinel {
+				<div class="kd-hend">{tr!("git.diff.end_of_history")}</div>
 			}
 			if shown == Shown::Skeleton {
 				<div class="kd-hlist">
@@ -68,15 +97,21 @@ enum Shown {
 #[derive(Default)]
 pub struct History {
 	/// What the list shows.
-	shown:   Shown,
+	shown:    Shown,
 	/// The virtual list while commits are available.
-	list:    Option<NodeId>,
+	list:     Option<NodeId>,
 	/// The commits.
-	commits: Option<Rc<Vec<Commit>>>,
+	commits:  Option<Rc<Vec<Commit>>>,
+	/// Per-commit file change kinds, parallel to `commits`.
+	changes:  Rc<Vec<Option<Change>>>,
+	/// Whether older commits remain beyond `commits`.
+	has_more: bool,
 	/// The list is showing (History mode).
-	on:      bool,
+	on:       bool,
 	/// The picked commit the mounted rows show.
-	picked:  Option<String>,
+	picked:   Option<String>,
+	/// Whether the header action listener has been installed.
+	wired:    bool,
 }
 
 /// Hides block `id`'s list and drops its rows.
@@ -84,10 +119,13 @@ pub fn reset(app: &mut Tern, id: u64) {
 	let Some((ui, diff)) = split(app, id) else {
 		return;
 	};
-	diff.history = History::default();
+	let wired = diff.history.wired;
+	diff.history = History { wired, ..History::default() };
 	ui.remove_class(diff.n.body(ui), "hist");
+	let head = diff.n.history_head(ui);
+	patch_head(ui, head, id, None);
 	let list = diff.n.history(ui);
-	patch_list(ui, list, Shown::Nothing);
+	patch_list(ui, list, Shown::Nothing, false);
 }
 
 /// Shows block `id`'s list in History mode and rebuilds it when the
@@ -96,12 +134,31 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let Some(n) = nodes(app, id) else {
 		return;
 	};
-	let (on, commits, picked) = open(app, id)
-		.map_or_default(|o| (o.mode == OpenMode::History, o.history.clone(), o.picked.clone()));
+	let (on, commits, changes, has_more, picked) = open(app, id).map_or_default(|o| {
+		(
+			o.mode == OpenMode::History,
+			o.history.clone(),
+			Rc::clone(&o.history_changes),
+			o.history_more,
+			o.picked.clone(),
+		)
+	});
 	let Some((ui, diff)) = split(app, id) else {
 		return;
 	};
 	let h = &mut diff.history;
+	if !h.wired {
+		h.wired = true;
+		let head = n.history_head(ui);
+		ui.on_action::<ViewOnGraph>(head, |doc, act| {
+			let id = act.0;
+			let sha = act.1.clone();
+			crate::view::defer(doc, move |app| {
+				super::jump_to_commit(app, id, &sha);
+			});
+			true
+		});
+	}
 	if on != h.on {
 		h.on = on;
 		ui.toggle_class(n.body(ui), "hist", on);
@@ -109,15 +166,20 @@ pub fn sync(app: &mut Tern, id: u64) {
 	if !on {
 		return;
 	}
+	let head = n.history_head(ui);
 	let key = commits
 		.as_ref()
 		.map_or(Shown::Skeleton, |c| Shown::List(Rc::as_ptr(c).addr()));
 	if h.shown != key {
 		h.shown = key;
 		h.commits.clone_from(&commits);
+		h.changes = changes;
+		h.has_more = has_more;
 		h.picked.clone_from(&picked);
+		patch_head(ui, head, id, picked.as_deref());
+		let end_sentinel = !has_more && commits.as_ref().is_some_and(|c| !c.is_empty());
 		let scroller = n.history(ui);
-		h.list = patch_list(ui, scroller, key);
+		h.list = patch_list(ui, scroller, key, end_sentinel);
 		let (Some(list), Some(commits)) = (h.list, &commits) else {
 			return;
 		};
@@ -139,6 +201,7 @@ pub fn sync(app: &mut Tern, id: u64) {
 		ui.scroll_to(scroller, 0.0, 0.0, ScrollBehavior::Instant);
 	} else if h.picked != picked {
 		h.picked.clone_from(&picked);
+		patch_head(ui, head, id, picked.as_deref());
 		let (Some(list), Some(commits)) = (h.list, &h.commits) else {
 			return;
 		};
@@ -148,6 +211,25 @@ pub fn sync(app: &mut Tern, id: u64) {
 			};
 			if let Some(&button) = ui.children(el).first() {
 				ui.toggle_class(button, "on", picked.as_deref() == Some(c.id.as_str()));
+			}
+		}
+		if let Some(idx) = picked
+			.as_deref()
+			.and_then(|sha| commits.iter().position(|c| c.id == sha))
+		{
+			let scroller = n.history(ui);
+			let z = ui.zoom_of(scroller);
+			#[expect(clippy::cast_precision_loss, reason = "history list index fits f32")]
+			let top = z.window((idx as f32).mul_add(ROW_H, 4.0));
+			let bottom = top + z.window(ROW_H);
+			let scroll_y = ui.node(scroller).scroll.y;
+			let view_h = ui.client_size(scroller).h;
+			if view_h > 0.0 {
+				if top < scroll_y {
+					ui.scroll_to(scroller, 0.0, top, ScrollBehavior::Instant);
+				} else if bottom > scroll_y + view_h {
+					ui.scroll_to(scroller, 0.0, bottom - view_h, ScrollBehavior::Instant);
+				}
 			}
 		}
 	}
@@ -186,6 +268,7 @@ fn fill_row(app: &mut Tern, id: u64, node: NodeId, idx: usize) {
 		return;
 	};
 	let commits = h.commits.clone();
+	let change = h.changes.get(idx).copied().flatten();
 	let Some(c) = commits.as_ref().and_then(|l| l.get(idx)) else {
 		return;
 	};
@@ -194,10 +277,14 @@ fn fill_row(app: &mut Tern, id: u64, node: NodeId, idx: usize) {
 	app.git.avatars.request(&app.session.repos, &c.email);
 	let images = app.git.avatars.images();
 	let title = format!("{}\n{} · {}", c.subject, c.author, fmt::date(c.time));
+	let st_class = change.map(|ch| format!("kd-hr-st {}", ch.as_str()));
 	ui!(patch &mut app.ui, node =>
 		<div class="kd-hs">
 			<button class="kd-hr" class:on={on} title={title}
 				on:click={PickHistoryCommit(id, c.id.clone())}>
+				if let (Some(ch), Some(cls)) = (change, st_class) {
+					<span class={cls} title={ch.label()}>{ch.marker()}</span>
+				}
 				<span class="kd-hr-av">
 					<AuthorAvatar name={&c.author} email={&c.email} class="sm" images={images}/>
 				</span>

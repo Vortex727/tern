@@ -132,6 +132,8 @@ pub struct GitSettings {
 	/// A Markdown file's diff shows both sides rendered, the changed blocks
 	/// and words marked (else the source lines).
 	pub diff_markdown_rendered: bool,
+	/// Show inline git blame annotations in the diff / file / history surface.
+	pub diff_blame:           bool,
 	/// How diffs treat whitespace (exact → ignore whitespace → ignore
 	/// formatting).
 	pub diff_whitespace:      Whitespace = Whitespace::Exact,

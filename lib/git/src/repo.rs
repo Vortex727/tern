@@ -25,6 +25,7 @@ use crate::{
 	ai::{Ai, Gateway},
 	ai_stage,
 	asset::Blob,
+	blame::BlameFile,
 	model::{
 		Change, Commit, CommitDetail, DiffDoc, DiffRequest, FileDoc, LineSel, Oid, Progress,
 		RangeDetail, Record, RepoPrefs, Rev, ReviewDetail, ReviewSource, RowKind, Scope, Snapshot,
@@ -303,45 +304,76 @@ impl Sides {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Open {
 	/// Which file and trees.
-	pub request:   DiffRequest,
+	pub request:         DiffRequest,
 	/// Diff, whole file or history.
-	pub mode:      OpenMode,
+	pub mode:            OpenMode,
 	/// The loaded diff.
-	pub doc:       Option<Arc<DiffDoc>>,
+	pub doc:             Option<Arc<DiffDoc>>,
 	/// The loaded file.
-	pub file:      Option<Rc<FileDoc>>,
+	pub file:            Option<Rc<FileDoc>>,
 	/// Both sides of the file whole, for a diff drawn from them (a rendered
 	/// Markdown diff, [`RepoSession::load_whole_file`]), or why they could
 	/// not be read (the diff stands).
-	pub whole:     Option<Result<Rc<FileDoc>, String>>,
+	pub whole:           Option<Result<Rc<FileDoc>, String>>,
 	/// The latest diff's sides as they stream in (a provisional view until
 	/// `doc` arrives; full-file highlighting context after).
-	pub sides:     Option<Sides>,
+	pub sides:           Option<Sides>,
 	/// The file's history (History mode).
-	pub history:   Option<Rc<Vec<Commit>>>,
+	pub history:         Option<Rc<Vec<Commit>>>,
+	/// Per-commit change kind for [`Self::history`], parallel to it.
+	pub history_changes: Rc<Vec<Option<Change>>>,
+	/// Older commits remain beyond [`Self::history`].
+	pub history_more:    bool,
 	/// The history commit shown (History mode).
-	pub picked:    Option<Oid>,
+	pub picked:          Option<Oid>,
+	/// Loaded per-line blame for [`Self::request`]'s path at the given rev.
+	pub blame:           Option<(Rev, Arc<BlameFile>)>,
+	/// Revision for which blame has already been requested or loaded.
+	pub blame_requested: Option<Rev>,
 	/// Current hunk index (hunk navigation, minimap highlight).
-	pub hunk:      usize,
+	pub hunk:            usize,
 	/// Row the view should scroll to next (taken by the view).
-	pub seek:      Option<usize>,
+	pub seek:            Option<usize>,
 	/// Rows picked for line staging.
-	pub rows:      BTreeSet<usize>,
+	pub rows:            BTreeSet<usize>,
 	/// Last picked row (Shift-click extends from it).
-	pub anchor:    Option<usize>,
+	pub anchor:          Option<usize>,
 	/// Find-in-diff (open when `Some`).
-	pub search:    Option<DiffSearch>,
+	pub search:          Option<DiffSearch>,
 	/// The doc failed to load.
-	pub error:     Option<String>,
+	pub error:           Option<String>,
 	/// The trees Diff and File modes compare (History picks replace
 	/// `request.scope` with the picked commit).
-	pub home:      Scope,
+	pub home:            Scope,
 	/// Land on the last hunk once the diff loads (stepping back from the
 	/// next file's first hunk).
-	pub land_last: bool,
+	pub land_last:       bool,
 }
 
 impl Open {
+	/// The revision [`Self::request`] blames (its new side).
+	#[must_use]
+	pub fn blame_rev(&self) -> Rev {
+		match &self.request.scope {
+			Scope::Unstaged => Rev::Worktree,
+			Scope::Staged => Rev::Index,
+			Scope::Commit(id) => Rev::Commit(id.clone()),
+			Scope::Range { newest, .. } => Rev::Commit(newest.clone()),
+			Scope::Compare { tip, .. } => Rev::Commit(tip.clone()),
+		}
+	}
+
+	/// Loaded blame for [`Self::blame_rev`], if already fetched and non-empty.
+	#[must_use]
+	pub fn blame_for_rev(&self) -> Option<&Arc<BlameFile>> {
+		let want = self.blame_rev();
+		self
+			.blame
+			.as_ref()
+			.filter(|(rev, blame)| *rev == want && !blame.lines.is_empty())
+			.map(|(_, blame)| blame)
+	}
+
 	/// A fresh surface for `request`.
 	fn new(request: DiffRequest, mode: OpenMode) -> Self {
 		Self {
@@ -353,7 +385,11 @@ impl Open {
 			whole: None,
 			sides: None,
 			history: None,
+			history_changes: Rc::default(),
+			history_more: false,
 			picked: None,
+			blame: None,
+			blame_requested: None,
 			hunk: 0,
 			seek: None,
 			rows: BTreeSet::new(),
@@ -570,6 +606,8 @@ struct Tickets {
 	peek:     u64,
 	/// File history.
 	history:  u64,
+	/// Per-line blame.
+	blame:    u64,
 	/// Patch for the AI.
 	patch:    u64,
 	/// `HEAD` message for amend.
@@ -897,7 +935,16 @@ impl RepoSession {
 					self.read_landed(false);
 				}
 				let changed = !snap.provisional && self.open_changed(&snap.working);
+				let head_changed = !snap.provisional && self.snap.head != snap.head;
 				self.set_snapshot(Rc::from(snap));
+				if head_changed
+					&& let Some(open) = &mut self.open
+					&& matches!(open.blame_rev(), Rev::Worktree | Rev::Index)
+				{
+					open.blame = None;
+					open.blame_requested = None;
+					self.tickets.blame = 0;
+				}
 				self.after_snapshot(changed);
 			},
 			Event::Worktree { path, changes } => {
@@ -987,7 +1034,7 @@ impl RepoSession {
 					.filter(|o| ticket == self.tickets.whole && o.request.path == file.path)?;
 				open.whole = Some(Ok(Rc::from(file)));
 			},
-			Event::FileHistory { path, commits } => {
+			Event::FileHistory { path, commits, changes, has_more } => {
 				let open = self
 					.open
 					.as_mut()
@@ -995,10 +1042,18 @@ impl RepoSession {
 				let newest = commits.first().map(|c| c.id.clone());
 				let pick = open.mode == OpenMode::History && open.picked.is_none();
 				open.history = Some(Rc::new(commits));
+				open.history_changes = Rc::new(changes);
+				open.history_more = has_more;
 				// History mode shows the newest change until another is picked.
 				if pick && let Some(id) = newest {
 					self.pick_history(&id);
 				}
+			},
+			Event::Blame { path, rev, blame } => {
+				let open = self.open.as_mut().filter(|o| {
+					ticket == self.tickets.blame && o.request.path == path && rev == o.blame_rev()
+				})?;
+				open.blame = Some((rev, Arc::from(*blame)));
 			},
 			Event::Patch { scope, text, agents } => {
 				if ticket != self.tickets.patch {
@@ -1079,6 +1134,13 @@ impl RepoSession {
 			if let Some(open) = self.open.as_mut().filter(|_| ticket == t.whole) {
 				open.whole = Some(Err(error.to_owned()));
 			}
+			return;
+		}
+		if what == "blame" {
+			if let Some(open) = self.open.as_mut().filter(|_| ticket == t.blame) {
+				open.blame = None;
+			}
+			tracing::debug!(error, "git blame unavailable");
 			return;
 		}
 		if let Some(open) = &mut self.open
@@ -1330,7 +1392,10 @@ impl RepoSession {
 				request.scope = scope;
 				self.load_open(request, mode, true);
 			},
-			None => self.open = None,
+			None => {
+				self.open = None;
+				self.tickets.blame = 0;
+			},
 		}
 		self
 			.checked
@@ -1796,7 +1861,10 @@ impl RepoSession {
 				self.load_open(request, mode, false);
 				self.after_status(false);
 			},
-			None => self.open = None,
+			None => {
+				self.open = None;
+				self.tickets.blame = 0;
+			},
 		}
 		self.touch();
 	}
@@ -2039,17 +2107,39 @@ impl RepoSession {
 			.is_some_and(|o| o.request.path == request.path);
 		let mut open = match self.open.take() {
 			Some(mut open) if keep && same => {
+				let prev_rev = open.blame_rev();
 				open.request = request;
 				open.mode = mode;
+				if open.blame_rev() != prev_rev
+					|| matches!(open.blame_rev(), Rev::Worktree | Rev::Index)
+				{
+					open.blame = None;
+					open.blame_requested = None;
+					self.tickets.blame = 0;
+				}
 				open
 			},
 			Some(old) if same => {
+				let prev_rev = old.blame_rev();
 				let mut open = Open::new(request, mode);
 				open.history = old.history;
+				open.history_changes = old.history_changes;
+				open.history_more = old.history_more;
 				open.search = old.search;
+				if open.blame_rev() == prev_rev
+					&& !matches!(open.blame_rev(), Rev::Worktree | Rev::Index)
+				{
+					open.blame = old.blame;
+					open.blame_requested = old.blame_requested;
+				} else {
+					self.tickets.blame = 0;
+				}
 				open
 			},
-			_ => Open::new(request, mode),
+			_ => {
+				self.tickets.blame = 0;
+				Open::new(request, mode)
+			},
 		};
 		match mode {
 			OpenMode::Diff => {
@@ -2092,6 +2182,7 @@ impl RepoSession {
 	pub fn close_file(&mut self) {
 		let before = self.place();
 		self.open = None;
+		self.tickets.blame = 0;
 		self.touch();
 		self.record(before);
 	}
@@ -2151,9 +2242,59 @@ impl RepoSession {
 		open.request.scope = Scope::Commit(id.to_owned());
 		open.doc = None;
 		open.sides = None;
+		open.blame = None;
+		open.blame_requested = None;
 		open.seek = Some(0);
+		self.tickets.blame = 0;
 		self.tickets.diff = self.worker.submit(Job::Diff(open.request.clone()));
 		self.touch();
+	}
+
+	/// Steps the picked commit in File History by `delta` rows (`1` older,
+	/// `-1` newer), clamped to the loaded history bounds. Returns `true` if
+	/// the picked commit changed.
+	pub fn step_history(&mut self, delta: isize) -> bool {
+		let next_id = {
+			let Some(open) = &self.open else {
+				return false;
+			};
+			let Some(commits) = open.history.as_deref() else {
+				return false;
+			};
+			if commits.is_empty() {
+				return false;
+			}
+			let current = open
+				.picked
+				.as_deref()
+				.and_then(|id| commits.iter().position(|c| c.id == id));
+			let next = match current {
+				Some(at) => at.saturating_add_signed(delta).min(commits.len() - 1),
+				None => 0,
+			};
+			if current == Some(next) {
+				return false;
+			}
+			commits[next].id.clone()
+		};
+		self.pick_history(&next_id);
+		true
+	}
+
+	/// Requests per-line blame for the currently open file at its active
+	/// revision if not already requested or loaded.
+	pub fn load_blame(&mut self) {
+		let Some(open) = &mut self.open else {
+			return;
+		};
+		let rev = open.blame_rev();
+		if open.blame_requested.as_ref() == Some(&rev) {
+			return;
+		}
+		open.blame_requested = Some(rev.clone());
+		self.tickets.blame = self
+			.worker
+			.submit(Job::Blame { path: open.request.path.clone(), rev });
 	}
 
 	/// Moves to the next (`1`) or previous (`-1`) hunk, wrapping.
@@ -2838,8 +2979,8 @@ mod tests {
 	use crate::{
 		GitConfig,
 		model::{
-			Change, Commit, DiffDoc, DiffRequest, DiffRow, Line, RowKind, Scope, Snapshot, Working,
-			WorkingFile,
+			Change, Commit, DiffDoc, DiffRequest, DiffRow, Line, Rev, RowKind, Scope, Snapshot,
+			Working, WorkingFile,
 		},
 		notes::{Level, Notes},
 		ops::Op,
@@ -3898,5 +4039,366 @@ mod tests {
 		script.answer(&mut s, 1, status(vec![edited("b", 21)]));
 		assert!(s.open.is_none(), "its file left the status");
 		assert_eq!(script.diffs().len(), 3);
+	}
+
+	#[test]
+	fn step_history_clamps_at_bounds_and_load_blame_tracks_rev() {
+		let script = Script::default();
+		let mut s = script.session();
+		let req = DiffRequest {
+			path:       String::from("a.rs"),
+			old_path:   None,
+			scope:      Scope::Unstaged,
+			whitespace: Default::default(),
+		};
+		s.open_file(req, OpenMode::History);
+		// Empty / unloaded history does not move.
+		assert!(!s.step_history(1));
+		assert!(!s.step_history(-1));
+
+		let mk = |id: &str| Commit {
+			id:      id.to_owned(),
+			subject: id.to_owned(),
+			summary: String::new(),
+			author:  String::from("A"),
+			email:   String::from("a@x"),
+			time:    1,
+			parents: Vec::new(),
+			refs:    Vec::new(),
+			local:   false,
+		};
+		let ticket = s.tickets.history;
+		script.answer(&mut s, ticket, Event::FileHistory {
+			path:     String::from("a.rs"),
+			commits:  vec![mk("c1"), mk("c2"), mk("c3")],
+			changes:  vec![Some(Change::Modified), Some(Change::Renamed), Some(Change::Added)],
+			has_more: false,
+		});
+		assert_eq!(s.open.as_ref().and_then(|o| o.picked.as_deref()), Some("c1"));
+		// Clamped at top.
+		assert!(!s.step_history(-1));
+		// Step down through c2 -> c3, then clamped at bottom.
+		assert!(s.step_history(1));
+		assert_eq!(s.open.as_ref().and_then(|o| o.picked.as_deref()), Some("c2"));
+		assert!(s.step_history(1));
+		assert_eq!(s.open.as_ref().and_then(|o| o.picked.as_deref()), Some("c3"));
+		assert!(!s.step_history(1));
+		// Step back up.
+		assert!(s.step_history(-1));
+		assert_eq!(s.open.as_ref().and_then(|o| o.picked.as_deref()), Some("c2"));
+
+		// Request blame at c2; duplicate call is a no-op until rev changes.
+		s.load_blame();
+		let blame_ticket = s.tickets.blame;
+		assert_eq!(
+			s.open.as_ref().and_then(|o| o.blame_requested.clone()),
+			Some(crate::model::Rev::Commit(String::from("c2")))
+		);
+		s.load_blame();
+		assert_eq!(s.tickets.blame, blame_ticket);
+
+		// Picking another commit resets blame_requested so blame reloads at c1.
+		assert!(s.step_history(-1));
+		assert!(
+			s.open
+				.as_ref()
+				.and_then(|o| o.blame_requested.as_ref())
+				.is_none()
+		);
+		s.load_blame();
+		assert_ne!(s.tickets.blame, blame_ticket);
+	}
+
+	#[test]
+	fn snapshot_head_change_clears_worktree_and_index_blame_but_keeps_commit_blame() {
+		let script = Script::default();
+		let mut s = script.session();
+		let h1 =
+			crate::model::Head::Branch { name: String::from("main"), oid: Some("a".repeat(40)) };
+		let h2 =
+			crate::model::Head::Branch { name: String::from("main"), oid: Some("b".repeat(40)) };
+		let working = Working {
+			files: vec![WorkingFile {
+				staged: Some(Change::Modified),
+				staged_stamp: 7,
+				..edited("a.rs", 10)
+			}],
+		};
+		script.answer(
+			&mut s,
+			1,
+			Event::Snapshot(Box::new(Snapshot {
+				head: h1.clone(),
+				working: working.clone(),
+				..Snapshot::default()
+			})),
+		);
+
+		let sample_blame = || {
+			Box::new(crate::blame::BlameFile {
+				commits:     vec![crate::blame::BlameCommit {
+					sha:         "a".repeat(40),
+					author:      String::from("Ada"),
+					author_mail: String::from("ada@x"),
+					author_time: 100,
+					summary:     String::from("init"),
+					uncommitted: false,
+				}],
+				lines:       vec![crate::blame::BlameLine {
+					commit_idx: 0,
+					orig_line:  1,
+					final_line: 1,
+				}],
+				time_bounds: Some((100, 100)),
+			})
+		};
+
+		// Worktree blame is cleared when HEAD moves in a non-provisional
+		// snapshot.
+		s.open_file(
+			DiffRequest {
+				path:       String::from("a.rs"),
+				old_path:   None,
+				scope:      Scope::Unstaged,
+				whitespace: Default::default(),
+			},
+			OpenMode::Diff,
+		);
+		s.load_blame();
+		let t_wt = s.tickets.blame;
+		script.answer(&mut s, t_wt, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Worktree,
+			blame: sample_blame(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_some());
+
+		// A provisional snapshot must not clear blame.
+		script.answer(
+			&mut s,
+			1,
+			Event::Snapshot(Box::new(Snapshot {
+				head: h2.clone(),
+				working: working.clone(),
+				provisional: true,
+				..Snapshot::default()
+			})),
+		);
+		assert!(s.open.as_ref().unwrap().blame.is_some());
+
+		// Non-provisional snapshot with new HEAD clears worktree blame and
+		// ticket.
+		script.answer(
+			&mut s,
+			2,
+			Event::Snapshot(Box::new(Snapshot {
+				head: h2.clone(),
+				working: working.clone(),
+				..Snapshot::default()
+			})),
+		);
+		let open = s.open.as_ref().unwrap();
+		assert!(open.blame.is_none());
+		assert!(open.blame_requested.is_none());
+		assert_eq!(s.tickets.blame, 0);
+
+		// Index blame is also cleared when HEAD moves.
+		s.open_file(
+			DiffRequest {
+				path:       String::from("a.rs"),
+				old_path:   None,
+				scope:      Scope::Staged,
+				whitespace: Default::default(),
+			},
+			OpenMode::Diff,
+		);
+		s.load_blame();
+		let t_idx = s.tickets.blame;
+		script.answer(&mut s, t_idx, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Index,
+			blame: sample_blame(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_some());
+		script.answer(
+			&mut s,
+			3,
+			Event::Snapshot(Box::new(Snapshot {
+				head: h1,
+				working: working.clone(),
+				..Snapshot::default()
+			})),
+		);
+		let open = s.open.as_ref().unwrap();
+		assert!(open.blame.is_none());
+		assert!(open.blame_requested.is_none());
+		assert_eq!(s.tickets.blame, 0);
+
+		// Immutable commit blame is preserved when HEAD moves.
+		let cid = "c".repeat(40);
+		s.open_file(
+			DiffRequest {
+				path:       String::from("a.rs"),
+				old_path:   None,
+				scope:      Scope::Commit(cid.clone()),
+				whitespace: Default::default(),
+			},
+			OpenMode::Diff,
+		);
+		s.load_blame();
+		let t_commit = s.tickets.blame;
+		script.answer(&mut s, t_commit, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Commit(cid),
+			blame: sample_blame(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_some());
+		script.answer(
+			&mut s,
+			4,
+			Event::Snapshot(Box::new(Snapshot { head: h2, working, ..Snapshot::default() })),
+		);
+		assert!(s.open.as_ref().unwrap().blame.is_some());
+	}
+
+	#[test]
+	fn stale_blame_tickets_and_mismatched_rev_are_rejected() {
+		let script = Script::default();
+		let mut s = script.session();
+		let working = Working {
+			files: vec![WorkingFile {
+				staged: Some(Change::Modified),
+				staged_stamp: 2,
+				..edited("a.rs", 1)
+			}],
+		};
+		script.answer(
+			&mut s,
+			1,
+			Event::Snapshot(Box::new(Snapshot { working, ..Snapshot::default() })),
+		);
+
+		let blame_payload = || {
+			Box::new(crate::blame::BlameFile {
+				commits:     vec![crate::blame::BlameCommit {
+					sha:         "1".repeat(40),
+					author:      String::from("Ada"),
+					author_mail: String::from("ada@x"),
+					author_time: 100,
+					summary:     String::from("s"),
+					uncommitted: false,
+				}],
+				lines:       vec![crate::blame::BlameLine {
+					commit_idx: 0,
+					orig_line:  1,
+					final_line: 1,
+				}],
+				time_bounds: Some((100, 100)),
+			})
+		};
+
+		let req_unstaged = DiffRequest {
+			path:       String::from("a.rs"),
+			old_path:   None,
+			scope:      Scope::Unstaged,
+			whitespace: Default::default(),
+		};
+
+		// 1. close_file resets tickets.blame so an in-flight answer is dropped.
+		s.open_file(req_unstaged.clone(), OpenMode::Diff);
+		s.load_blame();
+		let t_close = s.tickets.blame;
+		assert_ne!(t_close, 0);
+		s.close_file();
+		assert_eq!(s.tickets.blame, 0);
+		s.open_file(req_unstaged.clone(), OpenMode::Diff);
+		script.answer(&mut s, t_close, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Worktree,
+			blame: blame_payload(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_none());
+
+		// 2. load_open clearing blame resets tickets.blame (e.g. scope toggle).
+		s.load_blame();
+		let t_load = s.tickets.blame;
+		assert_ne!(t_load, 0);
+		s.toggle_scope();
+		assert_eq!(s.tickets.blame, 0);
+		assert_eq!(s.open.as_ref().unwrap().blame_rev(), Rev::Index);
+		script.answer(&mut s, t_load, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Index,
+			blame: blame_payload(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_none());
+
+		// 3. Event::Blame with matching ticket and path but wrong rev is dropped.
+		s.load_blame();
+		let t_rev = s.tickets.blame;
+		script.answer(&mut s, t_rev, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Worktree,
+			blame: blame_payload(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_none());
+		script.answer(&mut s, t_rev, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Index,
+			blame: blame_payload(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_some());
+
+		// 4. pick_history resets tickets.blame so a stale answer is dropped.
+		s.open_file(req_unstaged, OpenMode::History);
+		let mk = |id: &str| Commit {
+			id:      id.to_owned(),
+			subject: id.to_owned(),
+			summary: String::new(),
+			author:  String::from("A"),
+			email:   String::from("a@x"),
+			time:    1,
+			parents: Vec::new(),
+			refs:    Vec::new(),
+			local:   false,
+		};
+		let hist_ticket = s.tickets.history;
+		script.answer(&mut s, hist_ticket, Event::FileHistory {
+			path:     String::from("a.rs"),
+			commits:  vec![mk("c1"), mk("c2")],
+			changes:  vec![Some(Change::Modified), Some(Change::Added)],
+			has_more: false,
+		});
+		s.load_blame();
+		let t_hist = s.tickets.blame;
+		assert_ne!(t_hist, 0);
+		s.pick_history("c2");
+		assert_eq!(s.tickets.blame, 0);
+		script.answer(&mut s, t_hist, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Commit(String::from("c2")),
+			blame: blame_payload(),
+		});
+		assert!(s.open.as_ref().unwrap().blame.is_none());
+
+		// 5. Failed or empty blame answers keep blame_for_rev() as None so the UI
+		//    does not reserve a blank gutter, while blame_requested prevents
+		//    re-requesting until the file or HEAD changes.
+		s.load_blame();
+		let t_fail = s.tickets.blame;
+		assert_ne!(t_fail, 0);
+		script.answer(&mut s, t_fail, Event::Failed {
+			what:  "blame".into(),
+			error: String::from("untracked"),
+		});
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_none());
+		assert_eq!(s.open.as_ref().unwrap().blame_requested, Some(Rev::Commit(String::from("c2"))));
+		s.load_blame();
+		assert_eq!(s.tickets.blame, t_fail);
+
+		// Empty BlameFile (e.g. binary/oversized staged blob) also yields None.
+		s.open.as_mut().unwrap().blame =
+			Some((Rev::Commit(String::from("c2")), Arc::new(crate::blame::BlameFile::default())));
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_none());
 	}
 }

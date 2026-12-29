@@ -62,12 +62,16 @@ use crate::{
 		Tern,
 		diff::{
 			self, model,
-			rows::{self, ADVANCE, Hl, HlSource, Look, Rows, Runs, ScrollData},
+			rows::{self, ADVANCE, BlameLook, Hl, HlSource, Look, Rows, Runs, ScrollData},
 		},
 		git::{self, Origin, dialog, editor, fmt, menus},
 		touch::{self, Haptic},
 	},
 };
+
+/// Minimum split-diff viewport width (px) that keeps the compact inline blame
+/// gutter visible beside the right code column.
+const SPLIT_BLAME_MIN_WIDTH: f32 = 960.0;
 
 /// What the body shows.
 #[derive(Clone, Debug)]
@@ -347,6 +351,9 @@ pub(super) fn install(ui: &mut Document, root: NodeId, space: NodeId, id: u64) {
 					comments::on_row(app, id, idx, old);
 				}
 			},
+			rows::Action::OpenBlameCommit(sha) => {
+				super::jump_to_commit(app, id, &sha);
+			},
 		});
 		true
 	});
@@ -572,12 +579,29 @@ pub fn decided(app: &Tern, id: u64) -> bool {
 		.is_some_and(|s| !matches!(s, Show::Loading | Show::Stream(_)))
 }
 
+/// Whether block `id`'s scroller is wide enough (or unmeasured yet) to keep
+/// the compact split-diff blame gutter visible beside the right column.
+fn split_wide(app: &Tern, id: u64) -> bool {
+	surface(app, id).is_none_or(|d| {
+		let w = app.ui.client_size(d.n.scroll).w;
+		w <= 0.0 || w >= SPLIT_BLAME_MIN_WIDTH
+	})
+}
+
 /// Rebuilds block `id`'s rows when their content changed, then applies a
 /// pending seek and fills the viewport.
 pub fn sync(app: &mut Tern, id: u64) {
 	let Some(show) = show(app, id) else {
 		return;
 	};
+	let phone = crate::view::phone::on(app);
+	let is_diff = matches!(show, Show::Diff(_));
+	let split_rows = is_diff && diff::splits(app);
+	let want_blame = !phone && app.session.settings.git.diff_blame;
+	let wide_for_blame = !split_rows || split_wide(app, id);
+	if want_blame && matches!(show, Show::Diff(_) | Show::File(_)) && wide_for_blame {
+		git::with_repo(app, id, |repo, _| repo.load_blame());
+	}
 	let Some(open) = super::open(app, id) else {
 		return;
 	};
@@ -592,8 +616,11 @@ pub fn sync(app: &mut Tern, id: u64) {
 		.as_ref()
 		.is_none_or(|(path, scope)| *path != open.request.path || *scope != open.request.scope);
 	let content_changed = b.source.as_ref().is_none_or(|old| !old.same_source(&show));
-	let is_diff = matches!(show, Show::Diff(_));
-	let split_rows = is_diff && diff::splits(app);
+	let blame_rows = want_blame
+		&& is_diff
+		&& !super::rendered::shown(app, id)
+		&& wide_for_blame
+		&& open.blame_for_rev().is_some();
 	let wrap = is_diff && diff::wraps(app);
 	let annotations = match &show {
 		Show::Diff(doc) => annotations(app, id, doc),
@@ -601,11 +628,12 @@ pub fn sync(app: &mut Tern, id: u64) {
 	};
 	let width = (wrap || annotations.any()).then(|| wrap_width(app.ui.client_size(n.scroll)));
 	let size = font(app);
-	let pick = picks(open, crate::view::phone::on(app));
+	let pick = picks(open, phone);
 	let rebuilt = content_changed
 		|| changed_file
 		|| b.fold.changed
 		|| b.rows.split != split_rows
+		|| b.rows.blame != blame_rows
 		|| b.annotations != annotations
 		|| b.width != width
 		|| (b.rows.cols > 0) != wrap
@@ -1064,7 +1092,14 @@ fn rebuild(
 		super::media::clear(app, id);
 	}
 	let font = f32::from(font(app));
-	let split_rows = matches!(show, Show::Diff(_)) && diff::splits(app);
+	let is_diff = matches!(show, Show::Diff(_));
+	let split_rows = is_diff && diff::splits(app);
+	let blame_rows = !crate::view::phone::on(app)
+		&& is_diff
+		&& app.session.settings.git.diff_blame
+		&& !super::rendered::shown(app, id)
+		&& (!split_rows || split_wide(app, id))
+		&& super::open(app, id).is_some_and(|o| o.blame_for_rev().is_some());
 	let wrap = width.filter(|_| diff::wraps(app));
 	let source = annotations
 		.review
@@ -1116,6 +1151,7 @@ fn rebuild(
 	b.width = width;
 	b.annotations = annotations;
 	b.rows.split = split_rows;
+	b.rows.blame = blame_rows;
 	b.fold.changed = false;
 	if content_changed {
 		b.rows.revision += 1;
@@ -1186,6 +1222,7 @@ fn rebuild(
 	let view = n.view(ui);
 	ui.toggle_class(view, "st", !text);
 	ui.toggle_class(view, "split", split_rows);
+	ui.toggle_class(view, "blame", blame_rows);
 	ui.toggle_class(view, "file", matches!(show, Show::File(_) | Show::Stream(_)));
 	ui.toggle_class(view, "whole", matches!(show, Show::File(_)));
 	// The whole file shows the code view's own rail.
@@ -1322,7 +1359,12 @@ fn side_text<'a>(
 fn note_cols(b: &Body, width: u32, split: bool) -> usize {
 	let gw = (b.rows.digits() as f32).mul_add(b.rows.cw, 14.0 * b.rows.pad);
 	let gutters = if split { gw } else { gw * 2.0 };
-	let left = 20.0f32.mul_add(b.rows.pad, gutters);
+	let blame_w = if !split && b.rows.blame {
+		184.0 * b.rows.pad
+	} else {
+		0.0
+	};
+	let left = 20.0f32.mul_add(b.rows.pad, gutters) + blame_w;
 	let text = 40.0f32.mul_add(-b.rows.pad, width as f32 - left);
 	(text / b.rows.cw.max(1.0)).floor().max(16.0) as usize
 }
@@ -1646,11 +1688,19 @@ pub fn refit(app: &mut Tern, id: u64) {
 	let Some(diff) = surface(app, id) else {
 		return;
 	};
-	if diff
-		.body
-		.width
-		.is_some_and(|w| w != wrap_width(app.ui.client_size(diff.n.scroll)))
-	{
+	let client = app.ui.client_size(diff.n.scroll);
+	let want_split_blame = !crate::view::phone::on(app)
+		&& diff.body.rows.split
+		&& app.session.settings.git.diff_blame
+		&& !super::rendered::shown(app, id);
+	let open = super::open(app, id);
+	let has_blame = open.is_some_and(|o| o.blame_for_rev().is_some());
+	let blame_unrequested = open.is_some_and(|o| o.blame_requested.as_ref() != Some(&o.blame_rev()));
+	let wide = client.w >= SPLIT_BLAME_MIN_WIDTH;
+	let split_blame_changed = want_split_blame
+		&& client.w > 0.0
+		&& ((wide && has_blame) != diff.body.rows.blame || (wide && blame_unrequested));
+	if split_blame_changed || diff.body.width.is_some_and(|w| w != wrap_width(client)) {
 		sync(app, id);
 	}
 }
@@ -1670,6 +1720,14 @@ fn fill(app: &mut Tern, id: u64) {
 	let b = &view.diff.body;
 	let open = session.repos.get(&view.root).and_then(|r| r.open.as_ref());
 	let search = open.and_then(|o| o.search.as_ref());
+	let blame_file = b
+		.rows
+		.blame
+		.then(|| open.and_then(|o| o.blame_for_rev()))
+		.flatten();
+	let blame_bounds = blame_file.map_or((0, 0), |f| f.time_bounds());
+	let blame_now = blame_file.map_or(0, |_| fmt::now());
+	let blame_key = (b.rows.blame, blame_file.map(|f| std::sync::Arc::as_ptr(f).addr()));
 	let cursor = b
 		.cursor
 		.as_ref()
@@ -1716,9 +1774,15 @@ fn fill(app: &mut Tern, id: u64) {
 		let query = hit.map_or("", |(_, s)| s.query.as_str());
 		let pattern =
 			(!query.is_empty()).then(|| Rc::clone(pattern.get_or_insert_with(|| Rc::from(query))));
-		let content = (b.rows.shape, b.rows.lit(vis), pattern, review, scroll.pick);
+		let content = (b.rows.shape, b.rows.lit(vis), pattern, review, scroll.pick, blame_key);
 		ui.memo::<Rows, _>(node, content, |ui, node| {
-			let look = Look { query, comments: review, stage: scroll.pick, kx: scroll.kx };
+			let blame = blame_file.map(|file| BlameLook {
+				file:     file.as_ref(),
+				min_time: blame_bounds.0,
+				max_time: blame_bounds.1,
+				now:      blame_now,
+			});
+			let look = Look { query, comments: review, stage: scroll.pick, kx: scroll.kx, blame };
 			b.rows.paint(ui, slot, node, idx, look);
 			if let Vis::Note { note, line } = vis {
 				note_row(ui, b, node, note, line);
