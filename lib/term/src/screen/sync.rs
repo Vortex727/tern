@@ -8,7 +8,7 @@
 use std::sync::atomic::Ordering;
 
 use super::{CursorShape, Marker, NEXT_VERSION, Run, Screen, Selection};
-use crate::cell::{Color, Line};
+use crate::cell::{Cell, Color, Line};
 
 /// The live screen as a synchronized update began: its [`Frame`] and what
 /// draws over it.
@@ -53,6 +53,37 @@ pub(super) struct Frame {
 	pub(super) blink:       bool,
 }
 
+/// Whether `bytes`, parsed from [`crate::parser::Parser`]'s ground state, is
+/// guaranteed to finish by executing `CSI ? 2026 l` (ESU), so no held
+/// synchronized update can still be open when [`Screen::feed_tee`] returns.
+pub(super) fn closes_sync_batch(bytes: &[u8]) -> bool {
+	const ESU: &[u8] = b"\x1b[?2026l";
+	let Some(prefix) = bytes.strip_suffix(ESU) else {
+		return false;
+	};
+	// Ruling out 7-bit string introducers (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`,
+	// `ESC X`) guarantees the parser never enters `State::Str(_)`, and ruling
+	// out an unfinished `ESC` (+ intermediates `0x20..=0x2f`) at the end of
+	// `prefix` guarantees the parser is in `State::Normal` or `State::Csi` at
+	// `ESU`'s leading `0x1b`, where `ESU` always runs `set_synchronized(false)`.
+	let mut at = 0;
+	while let Some(rel) = memchr::memchr(0x1b, &prefix[at..]) {
+		let esc = at + rel;
+		let mut next = esc + 1;
+		while next < prefix.len() && (0x20..=0x2f).contains(&prefix[next]) {
+			next += 1;
+		}
+		if next >= prefix.len() {
+			return false;
+		}
+		if next == esc + 1 && matches!(prefix[next], b'P' | b'X' | b']' | b'^' | b'_') {
+			return false;
+		}
+		at = next + 1;
+	}
+	true
+}
+
 impl Screen {
 	/// Whether a synchronized update is in progress (?2026 / BSU): renderers
 	/// draw [`Screen::shown`], the screen as the update began.
@@ -78,17 +109,23 @@ impl Screen {
 	}
 
 	/// Begins (BSU) or ends (ESU) a synchronized update. Beginning one
-	/// freezes what renderers draw, unless one already holds (as in kitty),
-	/// and marks the running command as drawing in the cells
+	/// freezes what renderers draw, unless one already holds (as in kitty) or
+	/// the current [`Screen::feed_tee`] batch is known to close the update
+	/// before returning, and marks the running command as drawing in the cells
 	/// ([`Screen::command_drew`]).
 	pub(super) fn set_synchronized(&mut self, on: bool) {
 		self.modes.synchronized = on;
 		if !on {
-			self.vt.frozen = None;
+			if let Some(mut frozen) = self.vt.frozen.take() {
+				for line in &mut frozen.frame.lines {
+					line.bar = None;
+				}
+				self.vt.frozen_pool = frozen.frame.lines;
+			}
 			return;
 		}
 		self.shell.command_drew = true;
-		if self.vt.frozen.is_none() {
+		if self.vt.frozen.is_none() && !self.vt.skip_sync_freeze {
 			self.freeze();
 		}
 	}
@@ -156,16 +193,50 @@ impl Screen {
 		frozen.version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
 	}
 
-	/// Freezes what renderers draw as the live screen is now.
+	/// Freezes what renderers draw as the live screen is now, recycling pooled
+	/// line buffers from prior updates and skipping unchanged rows via
+	/// [`Line::mirror_cells`].
 	pub(super) fn freeze(&mut self) {
+		let mut lines = std::mem::take(&mut self.vt.frozen_pool);
+		let rows = self.grid.len();
+		lines.truncate(rows);
+		if lines.capacity() > rows.saturating_mul(2) {
+			lines.shrink_to(rows);
+		}
+		let max_cell_bytes = self
+			.cols
+			.saturating_mul(2)
+			.saturating_mul(size_of::<Cell>());
+		for (dst, src) in lines.iter_mut().zip(&self.grid) {
+			if dst.heap_bytes() > max_cell_bytes {
+				let cells = dst.cells_mut();
+				cells.clear();
+				cells.shrink_to(self.cols);
+			}
+			dst.mirror_cells(src);
+			dst.prompt = src.prompt;
+			dst.surface = src.surface;
+			if dst.bar != src.bar {
+				dst.bar.clone_from(&src.bar);
+			}
+		}
+		if lines.len() < rows {
+			lines.reserve(rows - lines.len());
+			for src in self.grid.iter().skip(lines.len()) {
+				// Populate the live row's non-zero stamp before cloning so the
+				// next freeze skips copying this row if it stays untouched.
+				let _ = src.stamp();
+				lines.push(src.clone());
+			}
+		}
 		self.hold(Frame {
-			lines:       self.grid.iter().cloned().collect(),
-			alt_screen:  self.alt_screen(),
-			cursor:      self.cursor_cell_at(0),
+			lines,
+			alt_screen: self.alt_screen(),
+			cursor: self.cursor_cell_at(0),
 			show_cursor: self.modes.show_cursor,
-			shape:       self.look.cursor_shape,
-			shape_set:   self.look.cursor_shape_set,
-			blink:       self.modes.cursor_blink,
+			shape: self.look.cursor_shape,
+			shape_set: self.look.cursor_shape_set,
+			blink: self.modes.cursor_blink,
 		});
 	}
 
@@ -272,23 +343,30 @@ impl Shown<'_> {
 	/// drawn ahead of the shell (`screen/ahead.rs`).
 	#[must_use]
 	pub fn runs(&self, row: u16) -> Vec<Run> {
+		let mut out = Vec::new();
+		self.runs_into(row, &mut out);
+		out
+	}
+
+	/// [`Shown::runs`], writing into `out` and reusing its `Vec` and per-run
+	/// `String`/`clusters` allocations across rows.
+	pub fn runs_into(&self, row: u16, out: &mut Vec<Run>) {
 		let Some(frozen) = self.frozen else {
-			let mut runs = self.screen.runs(row);
-			self.screen.ahead_text(row, &mut runs);
-			return runs;
+			self.screen.runs_into(row, out);
+			self.screen.ahead_text(row, out);
+			return;
 		};
-		frozen
-			.frame
-			.lines
-			.get(usize::from(row))
-			.map_or_default(|line| {
-				Screen::line_runs(
-					line,
-					frozen.selection,
-					frozen.marker.as_ref(),
-					frozen.first + u64::from(row),
-				)
-			})
+		let Some(line) = frozen.frame.lines.get(usize::from(row)) else {
+			out.clear();
+			return;
+		};
+		Screen::line_runs_into(
+			line,
+			frozen.selection,
+			frozen.marker.as_ref(),
+			frozen.first + u64::from(row),
+			out,
+		);
 	}
 
 	/// Range-row counterpart of [`Screen::has_tall_multicell_at_range`].
@@ -311,26 +389,36 @@ impl Shown<'_> {
 	/// Range-row counterpart of [`Shown::runs`].
 	#[must_use]
 	pub fn runs_at_range(&self, row: i64) -> Vec<Run> {
+		let mut out = Vec::new();
+		self.runs_at_range_into(row, &mut out);
+		out
+	}
+
+	/// Range-row counterpart of [`Shown::runs_into`].
+	pub fn runs_at_range_into(&self, row: i64, out: &mut Vec<Run>) {
 		let Some(frozen) = self.frozen else {
-			let mut runs = self.screen.runs_at_range(row);
+			self.screen.runs_at_range_into(row, out);
 			if let Ok(vis) = u16::try_from(row + self.screen.scroll.offset as i64)
 				&& usize::from(vis) < self.screen.rows
 			{
-				self.screen.ahead_text(vis, &mut runs);
+				self.screen.ahead_text(vis, out);
 			}
-			return runs;
+			return;
 		};
-		usize::try_from(row)
+		let Some(line) = usize::try_from(row)
 			.ok()
 			.and_then(|r| frozen.frame.lines.get(r))
-			.map_or_default(|line| {
-				Screen::line_runs(
-					line,
-					frozen.selection,
-					frozen.marker.as_ref(),
-					frozen.first.wrapping_add_signed(row),
-				)
-			})
+		else {
+			out.clear();
+			return;
+		};
+		Screen::line_runs_into(
+			line,
+			frozen.selection,
+			frozen.marker.as_ref(),
+			frozen.first.wrapping_add_signed(row),
+			out,
+		);
 	}
 
 	/// [`Screen::cursor`] of what shows.
@@ -646,5 +734,125 @@ mod tests {
 		assert_eq!(s.held_frame(), held_id);
 		assert_eq!(live_text(&s, s.shown().abs_row(0)), first);
 		assert_ne!(s.shown().version(), interactive_version);
+	}
+
+	#[test]
+	fn pooled_freeze_reuses_lines_across_updates_and_resizes() {
+		let mut s = Screen::new(16, 4);
+		s.feed(b"row0\r\nrow1\r\nrow2\r\nrow3");
+		// Open update 1 across two chunks so it freezes and populates the pool.
+		s.feed(b"\x1b[?2026h\x1b[2;1Hedit1");
+		assert_eq!(
+			[text(s.shown(), 0), text(s.shown(), 1), text(s.shown(), 2), text(s.shown(), 3)],
+			["row0", "row1", "row2", "row3"]
+		);
+		s.feed(b"\x1b[?2026l");
+		assert_eq!(s.vt.frozen_pool.len(), 4);
+		let pool_ptr = s.vt.frozen_pool.as_ptr();
+		// Open update 2: only row 1 changed; pool buffer is reused and row 1
+		// updates.
+		s.feed(b"\x1b[?2026h\x1b[3;1Hedit2");
+		assert!(s.vt.frozen_pool.is_empty());
+		assert_eq!(
+			s.vt.frozen.as_ref().expect("frozen").frame.lines.as_ptr(),
+			pool_ptr,
+			"freeze reuses the pooled Vec<Line>"
+		);
+		assert_eq!(
+			[text(s.shown(), 0), text(s.shown(), 1), text(s.shown(), 2), text(s.shown(), 3)],
+			["row0", "edit1", "row2", "row3"]
+		);
+		// Resize while held, then close and open again: resized pool lines still
+		// refresh.
+		s.resize(12, 3);
+		s.feed(b"\x1b[?2026l");
+		s.feed(b"\x1b[?2026h\x1b[1;1Hlive");
+		assert_eq!(text(s.shown(), 0), "edit1");
+		assert_eq!(text(s.shown(), 1), "edit2");
+		assert_eq!(text(s.shown(), 2), "row3");
+		s.feed(b"\x1b[?2026l");
+	}
+
+	#[test]
+	fn closed_single_batch_sync_elides_freeze_while_honoring_decrqm_and_edge_cases() {
+		assert!(closes_sync_batch(b"\x1b[?2026hhello\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026h\x1b\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026h\x1b(\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026h\x1b]0;title\x07\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026hpartial"));
+
+		let mut s = Screen::new(16, 2);
+		// Complete single-batch update with DECRQM ?2026 inside it.
+		s.feed(b"\x1b[?2026hframe1\x1b[?2026$p\x1b[?2026l");
+		assert!(!s.synchronized());
+		assert!(s.vt.frozen.is_none());
+		assert!(s.vt.frozen_pool.is_empty(), "single-batch sync skipped freezing");
+		assert_eq!(text(s.shown(), 0), "frame1");
+		assert_eq!(
+			s.take_replies(),
+			b"\x1b[?2026;1$y",
+			"DECRQM inside elided batch still reports mode 2026 set"
+		);
+
+		// A trailing ESC consumes the following ESC of ESU, so the update stays
+		// held.
+		s.feed(b"\x1b[?2026h\rchanged\x1b\x1b[?2026l");
+		assert!(s.synchronized(), "unfinished ESC kept sync open");
+		assert_eq!(text(s.shown(), 0), "frame1");
+	}
+
+	#[test]
+	fn runs_into_reuses_buffers_and_matches_runs() {
+		let mut s = Screen::new(20, 4);
+		s.feed("plain \x1b[31mred\x1b[0m\r\n日本語\r\ne\u{301}x\r\n".as_bytes());
+		let mut buf = Vec::new();
+		for row in 0..4 {
+			s.shown().runs_into(row, &mut buf);
+			assert_eq!(buf, s.shown().runs(row), "row {row} matches");
+			s.shown().runs_at_range_into(i64::from(row), &mut buf);
+			assert_eq!(buf, s.shown().runs_at_range(i64::from(row)), "range {row} matches");
+		}
+		// Blank row clears `buf`.
+		s.shown().runs_into(3, &mut buf);
+		assert!(buf.is_empty());
+	}
+
+	#[test]
+	fn frozen_pool_bounds_capacity_and_clears_bars_and_resets() {
+		let mut s = Screen::new(80, 20);
+		s.feed(b"hello\x1b[?2026h");
+		s.feed(b"\x1b[?2026l");
+		assert_eq!(s.vt.frozen_pool.len(), 20);
+		assert!(s.vt.frozen_pool.iter().all(|l| l.bar.is_none()));
+
+		// Leaving alt-screen clears and shrinks `frozen_pool`.
+		s.feed(b"\x1b[?1049h\x1b[?2026h");
+		s.feed(b"\x1b[?2026l");
+		assert_eq!(s.vt.frozen_pool.len(), 20);
+		s.feed(b"\x1b[?1049l");
+		assert!(s.vt.frozen_pool.is_empty());
+		assert_eq!(s.vt.frozen_pool.capacity(), 0);
+
+		// Hard RIS clears and shrinks `frozen_pool`.
+		s.feed(b"\x1b[?2026h");
+		s.feed(b"\x1b[?2026l");
+		assert_eq!(s.vt.frozen_pool.len(), 20);
+		s.feed(b"\x1bc");
+		assert!(s.vt.frozen_pool.is_empty());
+		assert_eq!(s.vt.frozen_pool.capacity(), 0);
+
+		// Shrinking the grid past 2x shrinks pooled `lines` and cell buffers on
+		// the next freeze.
+		s.feed(b"wide\x1b[?2026h");
+		s.feed(b"\x1b[?2026l");
+		assert!(s.vt.frozen_pool.capacity() >= 20);
+		assert!(s.vt.frozen_pool[0].heap_bytes() >= 80 * size_of::<Cell>());
+		s.resize(20, 4);
+		s.feed(b"\x1b[?2026h");
+		let frozen = s.vt.frozen.as_ref().expect("frozen");
+		assert!(frozen.frame.lines.capacity() <= 8);
+		assert!(frozen.frame.lines[0].heap_bytes() <= 40 * size_of::<Cell>());
+		assert_eq!(text(s.shown(), 0), "wide");
+		s.feed(b"\x1b[?2026l");
 	}
 }

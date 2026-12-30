@@ -381,6 +381,12 @@ impl Screen {
 	/// and the first call makes whatever arrived before it (a restored
 	/// snapshot included) arrive at `now_ms`.
 	pub fn set_surface_clock(&mut self, now_ms: u64) {
+		self.advance_surface_clock(now_ms);
+		self.tsp.surfaces.realtime_anchor = None;
+	}
+
+	/// Advances the stored surface clock without clearing any realtime anchor.
+	pub(crate) fn advance_surface_clock(&mut self, now_ms: u64) {
 		if !self.tsp.surfaces.clock_set {
 			self.tsp.surfaces.clock_set = true;
 			let delta = now_ms.saturating_sub(self.tsp.surfaces.clock);
@@ -391,11 +397,23 @@ impl Screen {
 		self.tsp.surfaces.clock = now_ms;
 	}
 
-	/// The host clock (monotonic milliseconds) last passed to
+	/// Sets or clears the monotonic realtime anchor used by
+	/// [`Surfaces::clock`] while background parsing may skip host clock
+	/// updates on quiet panes.
+	#[cfg(any(native, test))]
+	pub(crate) const fn set_surface_clock_anchor(
+		&mut self,
+		anchor: Option<(u64, web_time::Instant)>,
+	) {
+		self.tsp.surfaces.realtime_anchor = anchor;
+	}
+
+	/// The host clock (monotonic milliseconds): live monotonic time when
+	/// anchored in realtime mode, else the timestamp last passed to
 	/// [`Self::set_surface_clock`].
 	#[must_use]
-	pub const fn surface_clock(&self) -> u64 {
-		self.tsp.surfaces.clock
+	pub fn surface_clock(&self) -> u64 {
+		self.tsp.surfaces.clock()
 	}
 
 	/// Every anchor row of the active buffer whose surface exists, oldest
@@ -676,7 +694,7 @@ impl Screen {
 		if existing.is_none() || self.tsp.surfaces.awaiting.contains(&key) {
 			self.anchor_hibernated(key);
 		}
-		let clock = self.tsp.surfaces.clock;
+		let clock = self.tsp.surfaces.clock();
 		let mut surface = Surface::from_frozen_tail_at(key, header, initial_chunks, clock);
 		if !surface.sheets.is_empty() {
 			self.tsp.surfaces.sheets += 1;
@@ -752,7 +770,7 @@ impl Screen {
 		for node in &chunk.nodes {
 			collect_wire_named(node, &mut named);
 		}
-		let clock = self.tsp.surfaces.clock;
+		let clock = self.tsp.surfaces.clock();
 		let Some(surface) = self.tsp.surfaces.get_mut(key) else {
 			return false;
 		};
@@ -1401,7 +1419,7 @@ impl Screen {
 			self.surface_error(Some(sf), Some(seq), "frame ops must be an array".to_owned());
 			return;
 		};
-		let clock = self.tsp.surfaces.clock;
+		let clock = self.tsp.surfaces.clock();
 		let surface = self.tsp.surfaces.get_mut(key).expect("open surface");
 		let (errors, named) = surface.doc.apply_frame_with_named(ops, clock);
 		self.finish_surface_ops(key, sf, seq, errors, named);
@@ -1416,7 +1434,7 @@ impl Screen {
 			self.surface_error(Some(sf), Some(seq), "frame ops must be an array".to_owned());
 			return;
 		};
-		let clock = self.tsp.surfaces.clock;
+		let clock = self.tsp.surfaces.clock();
 		let surface = self.tsp.surfaces.get_mut(key).expect("open surface");
 		let (errors, named) = surface.doc.apply_frame_owned(ops, clock);
 		self.finish_surface_ops(key, sf, seq, errors, named);
@@ -1434,7 +1452,7 @@ impl Screen {
 			self.surface_error(Some(sf), Some(seq), "frame ops must be an array".to_owned());
 			return;
 		};
-		let clock = self.tsp.surfaces.clock;
+		let clock = self.tsp.surfaces.clock();
 		let surface = self.tsp.surfaces.get_mut(key).expect("open surface");
 		let (errors, named) = surface.doc.apply_prepared_ops(ops, clock);
 		self.finish_surface_ops(key, sf, seq, errors, named);

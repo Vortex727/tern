@@ -1197,6 +1197,14 @@ impl Terminal {
 		self.state.backlogged()
 	}
 
+	/// Whether background scrollback packing has uncollected results or was
+	/// deferred past the last pump; lock-free.
+	#[cfg(native)]
+	#[must_use]
+	pub fn history_pending(&self) -> bool {
+		self.state.history_pending()
+	}
+
 	/// Parses this remote terminal's output on a background worker,
 	/// instead of in [`Terminal::pump`], which then only reports what was
 	/// parsed: a program flooding output no longer holds up the thread that
@@ -1701,6 +1709,8 @@ impl Terminal {
 			return;
 		}
 		screen.resize(cols, rows);
+		#[cfg(native)]
+		self.state.mark_history_pending();
 		self.untold = true;
 	}
 
@@ -1739,6 +1749,8 @@ impl Terminal {
 		} else {
 			self.untold = true;
 		}
+		#[cfg(native)]
+		self.state.mark_history_pending();
 	}
 
 	/// Whether older cold scrollback pages await rewrapping at the current
@@ -1788,6 +1800,12 @@ impl Terminal {
 		self.state.screen_mut()
 	}
 
+	/// Drops any buffered bytes or in-flight upload held by the parser's
+	/// imageless tee copy ([`Screen::discard_imageless_tee`]).
+	pub fn discard_imageless_tee(&mut self) {
+		self.state.screen_mut().discard_imageless_tee();
+	}
+
 	/// Frees the screen and its history, leaving an empty one, and keeps the
 	/// program running: for a process that handed the terminal on and only
 	/// waits for the program to end.
@@ -1817,6 +1835,21 @@ impl Terminal {
 	/// towards the live screen), clamped; 0 offset is the live screen.
 	pub fn scroll(&mut self, delta: i32) {
 		self.state.screen_mut().scroll_display(delta);
+	}
+
+	/// Whether the program has signaled exit, without mutating `self.status` or
+	/// acquiring the screen lease. Used to guard lock-free idle skips before
+	/// taking a turn on a background-parsed terminal.
+	#[must_use]
+	pub fn exit_signaled(&mut self) -> bool {
+		if self.status.is_some() {
+			return true;
+		}
+		match &mut self.backend {
+			#[cfg(native)]
+			Backend::Pty(local) => local.try_wait().is_some(),
+			Backend::Remote { link, .. } => link.exit_status().is_some(),
+		}
 	}
 
 	/// The program's exit code, once the output it wrote before exiting has

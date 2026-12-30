@@ -648,6 +648,8 @@ impl Screen {
 			if save_cursor {
 				self.restore_cursor();
 			}
+			self.vt.frozen_pool.clear();
+			self.vt.frozen_pool.shrink_to_fit();
 		} else {
 			if save_cursor {
 				self.save_cursor();
@@ -708,6 +710,8 @@ impl Screen {
 			self.clear_history();
 			self.scroll.reached = 0;
 			self.graphics_reset(true);
+			self.vt.frozen_pool.clear();
+			self.vt.frozen_pool.shrink_to_fit();
 		}
 		self.modes = Modes { win32_input: self.modes.win32_input, ..Modes::default() };
 		// The mode's reset ends a held synchronized update.

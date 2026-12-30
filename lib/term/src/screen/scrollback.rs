@@ -65,7 +65,17 @@ const BURST_PAGES: usize = 2;
 const BURST_THRESHOLD: usize = 8;
 /// Pages' worth of returned cell buffers kept for rows scrolling in at most
 /// (see [`Scrollback::push_back`]).
-const SPARE_PAGES: usize = 2;
+const SPARE_PAGES: usize = 4;
+/// Maximum cold pages held when an active eviction stream (`drop_front`
+/// keeping pace with `push_back`) switches to the unpacked hot ring instead
+/// of LZ4-packing pages that will be evicted immediately. Covers bounded
+/// scrollbacks up to ~2,048 lines (including the default 2,000-line cap)
+/// while leaving larger scrollbacks tightly compressed.
+const BURST_RING_PAGES: usize = 16;
+/// Maximum unpacked lines held in `hot` during an active eviction burst
+/// (`BURST_RING_PAGES * PAGE + HOT`), sealed back down to [`HOT`] once
+/// output goes quiet ([`Scrollback::poll_ready`]).
+const BURST_HOT_MAX: usize = BURST_RING_PAGES * PAGE + HOT;
 /// Cold pages kept unpacked once read, the most recently read ones: a tall
 /// viewport spans two or three, the rest cover scrolling back and forth, a
 /// search's hits and a selection's ends, while an idle pane scrolled through
@@ -92,6 +102,11 @@ struct Landmarks {
 impl Landmarks {
 	/// The landmarks among `lines`, gathered in a single pass.
 	fn of(lines: &[Line]) -> Self {
+		Self::of_iter(lines)
+	}
+
+	/// The landmarks among `lines`, gathered in a single pass from an iterator.
+	fn of_iter<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Self {
 		let mut anchors = Vec::new();
 		let mut bars = Vec::new();
 		let mut statuses = Vec::new();
@@ -583,6 +598,11 @@ pub(crate) struct Scrollback {
 	open:          RefCell<VecDeque<u64>>,
 	/// Cached retained prompt count for a trimmed `pages[0]` (`skip > 0`).
 	front_prompts: Cell<Option<FrontPrompts>>,
+	/// Lines dropped from the front since the last seal or idle poll; once
+	/// this reaches [`PAGE`] on a small scrollback (`pages.len() <=
+	/// BURST_RING_PAGES`), sealing defers up to [`BURST_HOT_MAX`] so evicted
+	/// burst pages recycle in O(1) without LZ4 compression.
+	burst_drops:   usize,
 }
 
 impl Scrollback {
@@ -598,6 +618,7 @@ impl Scrollback {
 			pending:       VecDeque::new(),
 			open:          RefCell::new(VecDeque::new()),
 			front_prompts: Cell::new(None),
+			burst_drops:   0,
 		}
 	}
 
@@ -826,9 +847,22 @@ impl Scrollback {
 	}
 
 	/// Appends the newest line, sealing one or [`BURST_PAGES`] cold pages once
-	/// the hot tail reaches its threshold.
+	/// the hot tail reaches its threshold. During an active eviction burst on a
+	/// small bounded scrollback (`pages.len() <= BURST_RING_PAGES`), defers
+	/// sealing up to [`BURST_HOT_MAX`] so lines that will immediately scroll
+	/// off recycle directly from `hot` without LZ4 compression.
 	pub(crate) fn push_back(&mut self, line: Line) {
 		self.hot.push_back(line);
+		if self.burst_drops >= PAGE && self.pages.len() <= BURST_RING_PAGES {
+			if self.hot.len() >= BURST_HOT_MAX {
+				let evicting = self.burst_drops >= BURST_PAGES * PAGE;
+				self.seal_hot(BURST_PAGES);
+				if evicting {
+					self.burst_drops = PAGE;
+				}
+			}
+			return;
+		}
 		let batch = if self.pages.len() >= BURST_THRESHOLD {
 			BURST_PAGES
 		} else {
@@ -858,12 +892,13 @@ impl Scrollback {
 	/// Seals `count` pages from the front of `hot` and submits them together to
 	/// the packer thread.
 	fn seal_hot(&mut self, count: usize) {
+		self.burst_drops = 0;
 		self.trim_open();
 		let in_flight = self.pending.len();
 		self.poll_pending();
 		// Keep enough spare buffers to cover the next burst without hoarding
 		// unused cell allocations across the scrollback.
-		let spare_cap = (in_flight.min(1) + count).min(SPARE_PAGES) * PAGE;
+		let spare_cap = (in_flight.min(2) + count).min(SPARE_PAGES) * PAGE;
 		self.spares.truncate(spare_cap);
 		if count == 1 {
 			let page = take_page(&mut self.hot);
@@ -918,8 +953,18 @@ impl Scrollback {
 	/// [`Scrollback::pop_front`] that unpacks no page for the line itself.
 	pub(crate) fn drop_front(&mut self) -> Option<SurfaceId> {
 		if self.pages.is_empty() {
-			return self.hot.pop_front()?.surface;
+			let line = self.hot.pop_front()?;
+			self.burst_drops = self.burst_drops.saturating_add(1);
+			let anchor = line.surface;
+			if self.spares.len() < PAGE {
+				let (cells, dirty) = line.into_buffer();
+				if !cells.is_empty() {
+					self.spares.push((cells, dirty));
+				}
+			}
+			return anchor;
 		}
+		self.burst_drops = self.burst_drops.saturating_add(1);
 		if self.pages[0].landmarks.is_unknown() {
 			// The landmarks of a page from an older snapshot are only known
 			// unpacked.
@@ -931,18 +976,24 @@ impl Scrollback {
 	}
 
 	/// Steps past the first cold page's oldest line, recycling its backing
-	/// slab when it was the last slice referencing that slab.
+	/// slab when it was the last slice referencing that slab and reclaiming
+	/// any cancelled or unpolled packer cell buffers.
 	fn advance_front(&mut self) {
 		self.skip += 1;
 		if self.skip == PAGE {
 			if let Some(page) = self.pages.pop_front()
 				&& let Some(packed) = page.packed
 			{
-				packed.recycle_into(&mut self.slab);
+				let returned = packed.recycle_into(&mut self.slab);
+				let room = (SPARE_PAGES * PAGE).saturating_sub(self.spares.len());
+				self.spares.extend(returned.into_iter().take(room));
 			}
 			self.base += 1;
 			self.skip = 0;
 			*self.front_prompts.get_mut() = None;
+			while self.pending.front().is_some_and(|&name| name < self.base) {
+				self.pending.pop_front();
+			}
 		}
 	}
 
@@ -960,7 +1011,11 @@ impl Scrollback {
 			let lines = std::mem::take(page.lines_mut());
 			self.hot.extend(lines.into_iter().skip(skip));
 		}
-		self.hot.pop_back()
+		let popped = self.hot.pop_back();
+		if self.is_empty() {
+			self.burst_drops = 0;
+		}
+		popped
 	}
 
 	/// Where line `index` sits in its page: the lines after it start a
@@ -976,8 +1031,19 @@ impl Scrollback {
 	pub(crate) fn remove_pages(&mut self, index: usize, count: usize) -> Vec<Packed> {
 		let at = index + self.skip;
 		let first = at / PAGE;
-		let count = count.min(self.pages.len().saturating_sub(first));
 		if !at.is_multiple_of(PAGE) || count == 0 {
+			return Vec::new();
+		}
+		if first + count > self.pages.len() {
+			let need = (first + count) - self.pages.len();
+			let avail = self.hot.len().saturating_sub(HOT) / PAGE;
+			let seal = need.min(avail);
+			if seal > 0 {
+				self.seal_hot(seal);
+			}
+		}
+		let count = count.min(self.pages.len().saturating_sub(first));
+		if count == 0 {
 			return Vec::new();
 		}
 		if first == 0 {
@@ -1018,6 +1084,7 @@ impl Scrollback {
 	/// Gives back the capacity lines that left no longer need (after many
 	/// were dropped from the front).
 	pub(crate) fn shrink_to_fit(&mut self) {
+		self.burst_drops = 0;
 		self.pages.shrink_to_fit();
 		self.hot.shrink_to_fit();
 		self.pending.shrink_to_fit();
@@ -1029,6 +1096,14 @@ impl Scrollback {
 	/// uncollected until the next page seals. While pages still pack, `wake`
 	/// is woken after the last of them, for the owner to collect again.
 	pub(crate) fn poll_ready(&mut self, #[cfg(native)] wake: &Wake) {
+		self.burst_drops = 0;
+		let excess = self.hot.len().saturating_sub(HOT) / PAGE;
+		if excess > 0 {
+			self.seal_hot(excess);
+		}
+		if self.hot.capacity() > (HOT + BURST_PAGES * PAGE) * 2 {
+			self.hot.shrink_to(HOT + BURST_PAGES * PAGE);
+		}
 		self.poll_pending();
 		// The packer takes pages in the order they were sealed, so the newest
 		// one's end is the end of them all. One that ended since the poll is
@@ -1058,16 +1133,37 @@ impl Scrollback {
 	}
 
 	/// Collects all finished packer answers into `self.slab` and `self.spares`,
-	/// matching the idle post-poll state [`Scrollback::poll_ready`] leaves
-	/// behind in production (keeping the slab and `PAGE` spare buffers intact).
+	/// sealing any burst-deferred hot pages so the result matches the idle
+	/// post-poll state [`Scrollback::poll_ready`] leaves behind in production
+	/// (keeping the slab and `PAGE` spare buffers intact).
 	#[cfg(feature = "bench")]
 	pub(crate) fn drain_pending(&mut self) {
+		self.burst_drops = 0;
 		while let Some(name) = self.pending.pop_front() {
 			if let Some(packed) =
 				page_mut(&mut self.pages, self.base, name).and_then(|p| p.packed.as_mut())
 			{
 				self.spares.extend(packed.finish(&mut self.slab));
 			}
+		}
+		let excess = self.hot.len().saturating_sub(HOT) / PAGE;
+		for _ in 0..excess {
+			let lines = take_page(&mut self.hot);
+			let (landmarks, prompts) = PageLandmarks::of(&lines);
+			let mut packed = Packed::here_in(lines, &mut self.slab);
+			if let Some(returned) = packed.poll(&mut self.slab) {
+				self.spares.extend(returned);
+			}
+			self.pages.push_back(Page {
+				packed: Some(packed),
+				lines: OnceCell::new(),
+				landmarks,
+				links_cleared: false,
+				prompts,
+			});
+		}
+		if self.hot.capacity() > (HOT + BURST_PAGES * PAGE) * 2 {
+			self.hot.shrink_to(HOT + BURST_PAGES * PAGE);
 		}
 		self.spares.truncate(PAGE);
 	}
@@ -1491,26 +1587,54 @@ impl Scrollback {
 		self.hot.iter().for_each(f);
 	}
 
+	/// Number of full [`PAGE`]-sized chunks at the front of `hot` past [`HOT`],
+	/// emitted as regular cold pages by snapshot savers so burst-deferred hot
+	/// lines stay paged and respect snapshot byte caps.
+	const fn virtual_hot_pages(&self) -> usize {
+		if self.hot.len() >= HOT + PAGE {
+			(self.hot.len() - HOT) / PAGE
+		} else {
+			0
+		}
+	}
+
+	/// Encodes virtual hot page `v` (`0..self.virtual_hot_pages()`) as a
+	/// snapshot page and its landmarks.
+	fn save_virtual_hot_page(&self, v: usize) -> (Box<[u8]>, pb::Landmarks) {
+		let start = v * PAGE;
+		let end = start + PAGE;
+		let bytes = pack::pack_lines(self.hot.range(start..end));
+		let landmarks = (&Landmarks::of_iter(self.hot.range(start..end))).into();
+		(bytes, landmarks)
+	}
+
 	/// The scrollback as a snapshot message (its `cols` and `blocks` left for
 	/// the caller): the cold pages as they are stored with their landmarks,
 	/// then the hot tail as one more page (see [`Scrollback::restore`]).
 	pub(crate) fn save(&self) -> pb::History {
-		let (pages, landmarks) = self
-			.pages
-			.iter()
-			.map(|page| {
-				let (bytes, landmarks) = page.save();
-				(bytes.into_vec(), landmarks)
-			})
-			.unzip();
+		let vpages = self.virtual_hot_pages();
+		let mut pages = Vec::with_capacity(self.pages.len() + vpages);
+		let mut landmarks = Vec::with_capacity(self.pages.len() + vpages);
+		for page in &self.pages {
+			let (bytes, marks) = page.save();
+			pages.push(bytes.into_vec());
+			landmarks.push(marks);
+		}
+		for v in 0..vpages {
+			let (bytes, marks) = self.save_virtual_hot_page(v);
+			pages.push(bytes.into_vec());
+			landmarks.push(marks);
+		}
+		let tail_start = vpages * PAGE;
+		let tail_len = self.hot.len() - tail_start;
 		pb::History {
 			cols: 0,
 			skip: wire_size(self.skip),
 			pages,
-			hot_lines: wire_size(self.hot.len()),
-			hot: pack::pack_lines(&self.hot).into_vec(),
+			hot_lines: wire_size(tail_len),
+			hot: pack::pack_lines(self.hot.range(tail_start..)).into_vec(),
 			landmarks,
-			hot_statuses: pack::bar_statuses(&self.hot),
+			hot_statuses: pack::bar_statuses(self.hot.range(tail_start..)),
 			blocks: None,
 		}
 	}
@@ -1521,16 +1645,24 @@ impl Scrollback {
 	/// whole scrollback). `cap` counts each field's tag and length too; the
 	/// tail is written even when it alone is over `cap`.
 	pub(crate) fn save_within(&self, cap: usize) -> pb::History {
-		let hot = pack::pack_lines(&self.hot).into_vec();
-		let hot_statuses = pack::bar_statuses(&self.hot);
+		let vpages = self.virtual_hot_pages();
+		let tail_start = vpages * PAGE;
+		let tail_len = self.hot.len() - tail_start;
+		let hot = pack::pack_lines(self.hot.range(tail_start..)).into_vec();
+		let hot_statuses = pack::bar_statuses(self.hot.range(tail_start..));
 		let fixed = field_len(encoded_len_varint(u64::from(wire_size(self.skip))))
-			+ field_len(encoded_len_varint(u64::from(wire_size(self.hot.len()))))
+			+ field_len(encoded_len_varint(u64::from(wire_size(tail_len))))
 			+ field_len(bytes_len(hot.len()))
 			+ statuses_len(&hot_statuses);
 		let mut left = cap.saturating_sub(fixed);
 		let (mut pages, mut landmarks) = (Vec::new(), Vec::new());
-		for page in self.pages.iter().rev() {
-			let (bytes, marks) = page.save();
+		let total_pages = self.pages.len() + vpages;
+		for idx in (0..total_pages).rev() {
+			let (bytes, marks) = if idx >= self.pages.len() {
+				self.save_virtual_hot_page(idx - self.pages.len())
+			} else {
+				self.pages[idx].save()
+			};
 			let cost = field_len(bytes_len(bytes.len())) + field_len(bytes_len(marks.encoded_len()));
 			let Some(rest) = left.checked_sub(cost) else {
 				break;
@@ -1543,13 +1675,13 @@ impl Scrollback {
 		landmarks.reverse();
 		pb::History {
 			cols: 0,
-			skip: if pages.len() == self.pages.len() {
+			skip: if pages.len() == total_pages {
 				wire_size(self.skip)
 			} else {
 				0
 			},
 			pages,
-			hot_lines: wire_size(self.hot.len()),
+			hot_lines: wire_size(tail_len),
 			hot,
 			landmarks,
 			hot_statuses,
@@ -1567,8 +1699,20 @@ impl Scrollback {
 	pub(crate) fn save_before(&self, end: usize, cap: usize) -> (pb::History, usize) {
 		let end = end.min(self.len());
 		let cold = self.cold();
-		let (tail, mut first): (Vec<&Line>, usize) = if end > cold {
-			(self.hot.range(..end - cold).collect(), self.pages.len())
+		let real_pages = self.pages.len();
+		let vpages = self.virtual_hot_pages();
+		let virtual_cold = cold + vpages * PAGE;
+		let (tail, mut first): (Vec<&Line>, usize) = if end > virtual_cold {
+			(self.hot.range(vpages * PAGE..end - cold).collect(), real_pages + vpages)
+		} else if end > cold {
+			let hot_at = end - cold;
+			let (vpage, within) = (hot_at / PAGE, hot_at % PAGE);
+			let tail = if within > 0 {
+				self.hot.range(vpage * PAGE..hot_at).collect()
+			} else {
+				Vec::new()
+			};
+			(tail, real_pages + vpage)
 		} else {
 			let at = end + self.skip;
 			let (page, within) = (at / PAGE, at % PAGE);
@@ -1590,7 +1734,11 @@ impl Scrollback {
 		let mut left = cap.saturating_sub(fixed);
 		let (mut pages, mut landmarks) = (Vec::new(), Vec::new());
 		while first > 0 {
-			let (bytes, marks) = self.pages[first - 1].save();
+			let (bytes, marks) = if first > real_pages {
+				self.save_virtual_hot_page(first - 1 - real_pages)
+			} else {
+				self.pages[first - 1].save()
+			};
 			let cost = field_len(bytes_len(bytes.len())) + field_len(bytes_len(marks.encoded_len()));
 			left = match left.checked_sub(cost) {
 				Some(rest) => rest,
@@ -1696,6 +1844,7 @@ impl Scrollback {
 			return;
 		}
 		if self.skip == 0 && older.hot.is_empty() {
+			self.burst_drops = 0;
 			let added = older.pages.len() as u64;
 			let old_base = self.base;
 			let older_base = older.base;
@@ -1822,6 +1971,7 @@ impl Scrollback {
 			pending: prefix_pending,
 			open: RefCell::new(prefix_open),
 			front_prompts: Cell::new(self.front_prompts.take()),
+			burst_drops: 0,
 		})
 	}
 }
@@ -2456,5 +2606,220 @@ mod tests {
 		let before = unpack_count();
 		assert_eq!(two.prompt_starts(), 2);
 		assert_eq!(unpack_count() - before, 0);
+	}
+
+	#[test]
+	fn burst_ring_evicts_without_packing_and_preserves_snapshots_and_idle_sealing() {
+		let cap = 4 * PAGE;
+		let mut bar = RowBar::new(
+			Arc::new(PromptBar::from_json(r#"{"v":1}"#).expect("a bar")),
+			BarState::Collapsed,
+		);
+		bar.set_status(7);
+		let make = |n: usize| {
+			let mut l = Line::blank(16, Color::Default);
+			for (i, cell) in l.cells_mut().iter_mut().enumerate() {
+				cell.set_ch(char::from(b'a' + u8::try_from((n * 7 + i * 13) % 26).unwrap_or(0)));
+			}
+			l.surface = SurfaceId::new(u32::try_from(n + 1).unwrap_or(1)).filter(|_| n % 53 == 3);
+			l.bar = (n % 199 == 5).then(|| bar.clone());
+			l
+		};
+		let mut sb = Scrollback::new();
+		let mut model = VecDeque::new();
+		for n in 0..(cap * 3 + 29) {
+			let l = make(n);
+			sb.push_back(l.clone());
+			model.push_back(l);
+			if model.len() > cap {
+				let expected_anchor = model.pop_front().and_then(|evicted| evicted.surface);
+				assert_eq!(sb.drop_front(), expected_anchor);
+			}
+		}
+		assert_eq!(sb.len(), cap);
+		assert_eq!(sb.cold_pages(), 0, "active eviction burst stays in hot ring");
+		assert!(sb.spares.len() <= SPARE_PAGES * PAGE, "hot-ring eviction bounds spare buffers");
+		let spares_before = sb.spares.len();
+		for n in (cap * 3 + 29)..(cap * 3 + 29 + 2 * PAGE) {
+			let l = make(n);
+			sb.push_back(l.clone());
+			model.push_back(l);
+			let expected_anchor = model.pop_front().and_then(|evicted| evicted.surface);
+			assert_eq!(sb.drop_front(), expected_anchor);
+		}
+		assert!(
+			sb.spares.len() <= spares_before.max(PAGE),
+			"steady-state hot-ring eviction does not grow spares unboundedly"
+		);
+		assert_eq!(sb.spare(16).map(|l| l.cells().len()), Some(16), "evicted hot row recycles");
+
+		// Snapshot savers emit virtual hot pages seamlessly and preserve byte
+		// caps and tiling across boundaries.
+		let expected: Vec<Line> = model.iter().cloned().collect();
+		let whole = sb.save();
+		assert!(whole.pages.len() >= 3, "virtual hot pages are emitted as cold pages");
+		assert_eq!(lines(Scrollback::restore(whole.clone()).expect("restores")), expected);
+
+		let within = sb.save_within(whole.encoded_len() / 2);
+		assert!(within.encoded_len() <= whole.encoded_len() / 2);
+		let kept = lines(Scrollback::restore(within).expect("restores"));
+		assert!(!kept.is_empty() && kept.len() < expected.len());
+		assert_eq!(kept, expected[expected.len() - kept.len()..]);
+
+		for end in [expected.len(), expected.len() - 17, 2 * PAGE + 9, PAGE] {
+			let mut got = Vec::new();
+			let mut before = end;
+			while before > 0 {
+				let (part, start) = sb.save_before(before, whole.encoded_len() / 3);
+				assert!(start < before);
+				let chunk = lines(Scrollback::restore(part).expect("restores"));
+				assert_eq!(chunk.len(), before - start);
+				got = [chunk, got].concat();
+				before = start;
+			}
+			assert_eq!(got, expected[..end]);
+		}
+
+		// `remove_pages` seals just enough pages from `hot` when taking cold
+		// pages (its callers only elide pages without landmarks/bar statuses,
+		// so packed bytes intentionally omit `RowBar::status`).
+		let mut for_remove = sb.clone();
+		let removed = for_remove.remove_pages(PAGE, 2);
+		assert_eq!(removed.len(), 2);
+		let mut removed_lines = Vec::new();
+		for packed in removed {
+			removed_lines.extend(packed.decode_lines().expect("valid"));
+		}
+		let expected_removed: Vec<Line> = expected[PAGE..3 * PAGE]
+			.iter()
+			.cloned()
+			.map(|mut l| {
+				if let Some(b) = l.bar.as_mut() {
+					*b = RowBar::new(Arc::clone(&b.bar), b.state);
+				}
+				l
+			})
+			.collect();
+		assert_eq!(removed_lines, expected_removed);
+		let remaining_expected = [&expected[..PAGE], &expected[3 * PAGE..]].concat();
+		assert_eq!(lines(for_remove), remaining_expected);
+
+		// Idle poll seals deferred burst lines back down to `< HOT + PAGE`.
+		#[cfg(native)]
+		let (tx, woken) = flume::unbounded();
+		#[cfg(native)]
+		let wake = Wake::Channel(tx);
+		sb.poll_ready(
+			#[cfg(native)]
+			&wake,
+		);
+		#[cfg(native)]
+		while !sb.pending.is_empty() {
+			woken
+				.recv_timeout(std::time::Duration::from_secs(30))
+				.expect("idle seal wakes owner");
+			sb.poll_ready(&wake);
+		}
+		assert!(sb.cold_pages() >= 3, "idle poll seals burst ring back to cold pages");
+		assert!(sb.hot.len() < HOT + PAGE);
+		assert!(sb.spares.len() <= PAGE);
+		assert_eq!(lines(sb), expected);
+	}
+
+	#[test]
+	fn burst_ring_shrinks_idle_hot_capacity_and_avoids_sawtooth_at_cap_2200() {
+		let make = |n: usize| {
+			let mut l = Line::blank(8, Color::Default);
+			l.cells_mut()[0].set_ch(char::from(b'a' + u8::try_from(n % 26).unwrap_or(0)));
+			l
+		};
+
+		// Default 2000-line cap stays in non-blocking burst ring mode (0 cold
+		// pages in steady state) and shrinks `hot` capacity once idle.
+		let mut sb_default = Scrollback::new();
+		for n in 0..6000 {
+			sb_default.push_back(make(n));
+			if sb_default.len() > 2000 {
+				sb_default.drop_front();
+			}
+		}
+		assert_eq!(sb_default.len(), 2000);
+		assert_eq!(sb_default.cold_pages(), 0, "default 2000-line cap stays in hot ring");
+		let cap_before = sb_default.hot.capacity();
+		assert!(cap_before > (HOT + BURST_PAGES * PAGE) * 2);
+		#[cfg(native)]
+		let (tx, woken) = flume::unbounded();
+		#[cfg(native)]
+		let wake = Wake::Channel(tx);
+		sb_default.poll_ready(
+			#[cfg(native)]
+			&wake,
+		);
+		#[cfg(native)]
+		while !sb_default.pending.is_empty() {
+			woken
+				.recv_timeout(std::time::Duration::from_secs(30))
+				.expect("idle seal wakes owner");
+			sb_default.poll_ready(&wake);
+		}
+		assert!(
+			sb_default.hot.capacity() <= (HOT + BURST_PAGES * PAGE) * 2,
+			"poll_ready shrinks oversized hot capacity (was {cap_before}, now {})",
+			sb_default.hot.capacity()
+		);
+		assert!(sb_default.hot.capacity() < cap_before);
+
+		// Caps in `2080..=2335` (such as 2200) must seal steadily in
+		// `BURST_PAGES` increments rather than oscillating with 16-page seals.
+		let cap = 2200;
+		let mut sb = Scrollback::new();
+		let mut model = VecDeque::new();
+		let mut max_seal_jump = 0usize;
+		let mut max_steady_cold = 0usize;
+		for n in 0..(cap * 4) {
+			let cold_before = sb.cold_pages();
+			let l = make(n);
+			sb.push_back(l.clone());
+			let jump = sb.cold_pages().saturating_sub(cold_before);
+			max_seal_jump = max_seal_jump.max(jump);
+			model.push_back(l);
+			if model.len() > cap {
+				model.pop_front();
+				sb.drop_front();
+			}
+			if n >= cap * 2 {
+				max_steady_cold = max_steady_cold.max(sb.cold_pages());
+			}
+		}
+		assert_eq!(sb.len(), cap);
+		assert!(
+			max_seal_jump <= BURST_PAGES,
+			"push_back must never trigger a 16-page sawtooth seal (saw {max_seal_jump})"
+		);
+		assert!(
+			max_steady_cold <= BURST_PAGES + 2,
+			"steady-state cold pages at cap=2200 stay small (saw {max_steady_cold})"
+		);
+		let cap_2200_before = sb.hot.capacity();
+		assert!(cap_2200_before > (HOT + BURST_PAGES * PAGE) * 2);
+		#[cfg(native)]
+		let (tx2, woken2) = flume::unbounded();
+		#[cfg(native)]
+		let wake2 = Wake::Channel(tx2);
+		sb.poll_ready(
+			#[cfg(native)]
+			&wake2,
+		);
+		#[cfg(native)]
+		while !sb.pending.is_empty() {
+			woken2
+				.recv_timeout(std::time::Duration::from_secs(30))
+				.expect("idle seal wakes owner");
+			sb.poll_ready(&wake2);
+		}
+		assert!(sb.hot.capacity() <= (HOT + BURST_PAGES * PAGE) * 2);
+		assert!(sb.hot.len() < HOT + PAGE);
+		let expected: Vec<Line> = model.into_iter().collect();
+		assert_eq!(lines(sb), expected);
 	}
 }

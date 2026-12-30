@@ -914,44 +914,48 @@ pub struct TermProgram {
 pub struct Surfaces {
 	/// Surfaces in open order, which is handle order (handles are
 	/// allocated increasing and snapshots keep them).
-	pub(crate) list:        Vec<Surface>,
+	pub(crate) list:            Vec<Surface>,
 	/// The next handle number.
-	pub(crate) next:        u32,
+	pub(crate) next:            u32,
 	/// Whether the alternate buffer is active.
-	pub(crate) alt:         bool,
+	pub(crate) alt:             bool,
 	/// Blobs by sha256 hex.
-	pub(crate) blobs:       HashMap<String, Blob>,
+	pub(crate) blobs:           HashMap<String, Blob>,
 	/// Bytes of blobs kept.
-	pub(crate) blob_len:    usize,
+	pub(crate) blob_len:        usize,
 	/// Blob use counter.
-	pub(crate) blob_use:    u64,
+	pub(crate) blob_use:        u64,
 	/// Blobs newly stored ([`Surfaces::blob_version`]).
-	pub(crate) blobs_in:    u64,
+	pub(crate) blobs_in:        u64,
 	/// Blob ids `image` nodes named that neither the store nor the blob
 	/// cache held when looked for, each reported once
 	/// ([`crate::Screen::take_missing_blobs`]); storing one forgets it.
-	pub(crate) sought:      HashSet<String>,
+	pub(crate) sought:          HashSet<String>,
 	/// Stylesheet messages accepted (the next [`Surface::sheets_version`]).
-	pub(crate) sheets:      u64,
+	pub(crate) sheets:          u64,
 	/// Chunk reassembly.
-	pub(crate) chunks:      wire::Reassembler,
+	pub(crate) chunks:          wire::Reassembler,
 	/// Host clock (ms).
-	pub(crate) clock:       u64,
+	pub(crate) clock:           u64,
 	/// Whether the host set the clock yet.
-	pub(crate) clock_set:   bool,
+	pub(crate) clock_set:       bool,
+	/// Monotonic anchor `(base_ms, at)` while `Realtime` background parsing
+	/// may skip per-frame host clock updates on quiet panes; `None` in `Fixed`
+	/// mode or on foreground screens whose clock is strictly explicit.
+	pub(crate) realtime_anchor: Option<(u64, web_time::Instant)>,
 	/// The host's hello inputs.
-	pub(crate) env:         SurfaceEnv,
+	pub(crate) env:             SurfaceEnv,
 	/// Retention budget in bytes.
-	pub(crate) budget:      usize,
+	pub(crate) budget:          usize,
 	/// Surfaces restored from a snapshot whose anchor is expected in
 	/// scrollback that hasn't arrived yet.
-	pub(crate) awaiting:    Vec<SurfaceId>,
+	pub(crate) awaiting:        Vec<SurfaceId>,
 	/// The program speaking the protocol: whether it gets answers and what
 	/// its `hello` said.
-	pub(crate) program:     Program,
+	pub(crate) program:         Program,
 	/// Surfaces a snapshot being replayed marks hibernated once its frames
 	/// are in ([`crate::Screen::restore`]).
-	pub(crate) hibernating: Vec<SurfaceId>,
+	pub(crate) hibernating:     Vec<SurfaceId>,
 }
 
 impl Surfaces {
@@ -1182,10 +1186,17 @@ impl Surfaces {
 		self.blobs_in
 	}
 
-	/// The host clock (ms) as last set.
+	/// The host clock (ms): live monotonic time while anchored in realtime
+	/// mode, else the timestamp last set.
 	#[must_use]
-	pub const fn clock(&self) -> u64 {
-		self.clock
+	pub fn clock(&self) -> u64 {
+		match self.realtime_anchor {
+			Some((base_ms, at)) => {
+				let elapsed = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+				base_ms.saturating_add(elapsed).max(self.clock)
+			},
+			None => self.clock,
+		}
 	}
 
 	/// The host's hello inputs.

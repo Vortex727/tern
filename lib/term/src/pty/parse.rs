@@ -106,7 +106,9 @@ impl Parsed {
 	fn advance_surface_clock(&mut self) {
 		if let Some((clock, at)) = self.surface_clock {
 			let elapsed = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
-			self.screen.set_surface_clock(clock.saturating_add(elapsed));
+			self
+				.screen
+				.advance_surface_clock(clock.saturating_add(elapsed));
 		}
 	}
 
@@ -349,14 +351,21 @@ impl Lease {
 
 	/// Like [`Self::set_surface_clock`], using a pre-resolved `now_ms`.
 	pub(super) fn set_surface_clock_ms(&mut self, clock: SurfaceClock, now: u64) {
+		#[cfg(native)]
+		let background = self.job.is_some();
 		let state = self.get_mut();
 		state.screen.set_surface_clock(now);
+		#[cfg(not(native))]
+		let _ = clock;
 		#[cfg(native)]
 		{
 			state.surface_clock = match clock {
 				SurfaceClock::Realtime { ms, at } => Some((ms, at)),
 				SurfaceClock::Fixed(_) => None,
 			};
+			if background {
+				state.screen.set_surface_clock_anchor(state.surface_clock);
+			}
 		}
 	}
 
@@ -486,6 +495,25 @@ impl Lease {
 		changed
 	}
 
+	/// Whether background scrollback packing has uncollected results or was
+	/// deferred past the last pump; lock-free.
+	#[cfg(native)]
+	pub(super) fn history_pending(&self) -> bool {
+		self
+			.job
+			.as_ref()
+			.is_some_and(|job| job.history_pending.load(Ordering::Acquire))
+	}
+
+	/// Notes that scrollback packing may need a follow-up [`Self::poll_history`]
+	/// once the terminal goes quiet.
+	#[cfg(native)]
+	pub(super) fn mark_history_pending(&self) {
+		if let Some(job) = &self.job {
+			job.history_pending.store(true, Ordering::Release);
+		}
+	}
+
 	/// Collects the scrollback pages packed since they were sealed
 	/// ([`Screen::poll_history`]). Those still packing wake the owner of a
 	/// background job; any other owner finds them at its next pump.
@@ -494,7 +522,16 @@ impl Lease {
 		{
 			self.get();
 			let nobody = Wake::Noop;
-			let wake = self.job.as_ref().map_or(&nobody, |job| &job.wake);
+			let wake = match &self.job {
+				Some(job) => {
+					// Clear before polling so any packer finishing concurrently
+					// or afterwards sets the flag back to `true` via
+					// `history_wake` without being overwritten.
+					job.history_pending.store(false, Ordering::Release);
+					&job.history_wake
+				},
+				None => &nobody,
+			};
 			self
 				.held
 				.get_mut()
@@ -554,7 +591,18 @@ impl Lease {
 		// the parsed backlog even with an empty inbox.
 		// Take the initial lease even for a newly attached screen: its
 		// restored surfaces and status must be published before the job runs.
-		let backlogged = self.get().backlogged();
+		let backlogged = {
+			let state = self.get_mut();
+			state.screen.set_surface_clock_anchor(state.surface_clock);
+			state.backlogged()
+		};
+		let history_pending = Arc::new(AtomicBool::new(true));
+		let history_flag = Arc::clone(&history_pending);
+		let history_target = wake.clone();
+		let history_wake = Wake::new(move || {
+			history_flag.store(true, Ordering::Release);
+			history_target.wake();
+		});
 		let job = Arc::new(Job {
 			state: Arc::clone(self.state()),
 			inbox: inbox.clone(),
@@ -566,6 +614,8 @@ impl Lease {
 			freed: Condvar::new(),
 			told: AtomicBool::new(false),
 			fresh: AtomicBool::new(false),
+			history_pending,
+			history_wake,
 			summary: Mutex::new(ScreenSummary::default()),
 			summary_changed: AtomicBool::new(false),
 			wake,
@@ -674,6 +724,13 @@ pub(super) struct Job {
 	told:            AtomicBool,
 	/// It parsed output the owner has not pumped yet ([`Lease::pump`]).
 	fresh:           AtomicBool,
+	/// Scrollback packing may have uncollected results (set on background parse
+	/// and whenever a background scrollback pack job wakes the owner; cleared
+	/// right before [`Lease::poll_history`] polls the packer).
+	history_pending: Arc<AtomicBool>,
+	/// Passed to [`Screen::poll_history`] so finished pack jobs set
+	/// `history_pending` before waking the owner.
+	history_wake:    Wake,
 	/// Wakes the owner.
 	wake:            Wake,
 }
@@ -835,6 +892,7 @@ impl Job {
 			Some(ready.frame)
 		};
 		self.publish(&mut state);
+		self.history_pending.store(true, Ordering::Release);
 		self.fresh.store(true, Ordering::Release);
 		let more = state.backlogged();
 		drop(state);
@@ -878,6 +936,7 @@ impl Job {
 			let generation = state.screen.surface_generation();
 			if parsed {
 				self.publish(&mut state);
+				self.history_pending.store(true, Ordering::Release);
 				self.fresh.store(true, Ordering::Release);
 			}
 			drop(state);
@@ -900,6 +959,7 @@ impl Job {
 		if parsed {
 			// Set under the lock, so the owner's pump finds it in the screen.
 			self.publish(&mut state);
+			self.history_pending.store(true, Ordering::Release);
 			self.fresh.store(true, Ordering::Release);
 		}
 		let more = state.backlogged();
@@ -1669,5 +1729,121 @@ mod tests {
 			assert_eq!(s.editing_id, expected_inline);
 			assert!(s.paste_events);
 		});
+	}
+
+	/// On a quiet background-parsed terminal in `Realtime` mode,
+	/// `Surfaces::clock()` advances monotonically even when no new poll calls
+	/// `set_surface_clock_ms`, while switching to `Fixed` freezes it.
+	#[test]
+	fn realtime_background_surface_clock_advances_without_repolling() {
+		let inbox = Inbox::new();
+		let mut term = Terminal::remote(Screen::new(40, 10), Silent, &inbox);
+		let started = Instant::now();
+		term.set_surface_clock(SurfaceClock::Realtime { ms: 1000, at: started });
+		term.parse_in_background(Wake::Noop);
+		let t0 = term.screen().surfaces().clock();
+		term.release();
+
+		std::thread::sleep(Duration::from_millis(25));
+		let t1 = term.screen().surfaces().clock();
+		assert!(t1 >= t0 + 15, "realtime surface clock should advance while idle: t0={t0}, t1={t1}");
+		term.release();
+
+		// Switching to Fixed freezes the clock deterministically.
+		term.set_surface_clock(SurfaceClock::Fixed(5000));
+		assert_eq!(term.screen().surfaces().clock(), 5000);
+		term.release();
+		std::thread::sleep(Duration::from_millis(20));
+		assert_eq!(term.screen().surfaces().clock(), 5000);
+	}
+
+	/// `Terminal::exit_signaled()` detects a remote link exit without mutating
+	/// `self.status` or acquiring the screen lease, preventing TOCTOU lease
+	/// leaks when final output and exit arrive together.
+	#[test]
+	fn exit_signaled_does_not_acquire_screen_lease() {
+		struct ExitLink(Arc<std::sync::atomic::AtomicI32>);
+		impl crate::pty::Link for ExitLink {
+			fn write(&mut self, _: &[u8]) {}
+
+			fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+			fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+			fn exit_status(&mut self) -> Option<i32> {
+				let code = self.0.load(Ordering::Acquire);
+				(code != i32::MIN).then_some(code)
+			}
+
+			fn clear(&mut self) {}
+		}
+
+		let inbox = Inbox::new();
+		let exit = Arc::new(std::sync::atomic::AtomicI32::new(i32::MIN));
+		let mut term = Terminal::remote(Screen::new(40, 10), ExitLink(Arc::clone(&exit)), &inbox);
+		term.parse_in_background(Wake::Noop);
+		assert!(term.state.held.get().is_none());
+		assert!(!term.exit_signaled());
+		assert!(term.state.held.get().is_none());
+
+		// Signal exit while output is still queued; `exit_signaled()` must
+		// report `true` without acquiring the lease or caching `status`.
+		exit.store(42, Ordering::Release);
+		inbox.push(b"final output before exit");
+		assert!(term.exit_signaled());
+		assert!(term.state.held.get().is_none(), "exit_signaled must not lock screen");
+		assert_eq!(term.status, None, "exit_signaled must not mutate cached status");
+	}
+
+	/// Background scrollback packing keeps `history_pending()` raised until the
+	/// burst settles and `pump()` collects the packed pages (including any
+	/// follow-up wake from the packer thread).
+	#[cfg(unix)]
+	#[test]
+	fn background_scrollback_packer_wake_marks_history_pending() {
+		let inbox = Inbox::new();
+		let (tx, rx) = flume::unbounded();
+		let mut term = Terminal::remote(Screen::new(40, 10), Silent, &inbox);
+		term.parse_in_background(Wake::Channel(tx));
+		let job = term.state.job.clone().expect("background job");
+
+		// Initial pump clears the initial `history_pending` flag.
+		term.pump();
+		term.release();
+		assert!(!term.history_pending());
+
+		// Push enough lines to overflow hot scrollback and schedule background
+		// page packing.
+		let mut burst = String::new();
+		for i in 0..4000 {
+			let _ = writeln!(burst, "scrollback line {i:04} with content for packer");
+		}
+		inbox.push(burst.as_bytes());
+
+		let deadline = Instant::now() + Duration::from_secs(15);
+		while job.phase.load(Ordering::Acquire) != IDLE || inbox.pending() {
+			assert!(Instant::now() < deadline, "background parse never settled");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		// Even after the worker reaches IDLE, `history_pending()` must remain
+		// true until `pump()` runs `poll_history()`.
+		assert!(term.history_pending());
+
+		// Pump whenever `backlogged()` or `history_pending()` is true, mirroring
+		// `Session::poll`'s idle-skip guard, until scrollback is collected.
+		let collect_deadline = Instant::now() + Duration::from_secs(15);
+		loop {
+			if term.backlogged() || term.history_pending() {
+				term.pump();
+				term.release();
+			}
+			let collected = term.screen().history_collected();
+			term.release();
+			if collected && !term.history_pending() {
+				break;
+			}
+			assert!(Instant::now() < collect_deadline, "scrollback packer never collected");
+			let _ = rx.recv_timeout(Duration::from_millis(5));
+		}
 	}
 }

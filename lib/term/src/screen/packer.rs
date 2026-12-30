@@ -24,10 +24,12 @@
 //! A terminal about to go quiet asks to be woken when its last job is over
 //! ([`Packed::wake_when_done`]): no further seal would collect that answer.
 
-use std::{cell::OnceCell, sync::Arc};
+use std::{
+	cell::{OnceCell, RefCell},
+	sync::Arc,
+};
 #[cfg(native)]
 use std::{
-	cell::RefCell,
 	collections::VecDeque,
 	fmt,
 	panic::{self, AssertUnwindSafe},
@@ -52,7 +54,7 @@ pub(super) type Buffer = (Vec<Cell>, usize);
 /// Pages waiting for the packer at most; sealing one more packs it in place,
 /// bounding unpacked in-flight cell buffers while keeping the packer fed.
 #[cfg(native)]
-const BACKLOG: usize = 4;
+const BACKLOG: usize = 8;
 
 /// Packer threads per process: one thread handles streaming bursts without
 /// cross-core lock or allocator contention; overflow packs in place on the
@@ -156,6 +158,18 @@ impl PageSlab {
 	}
 }
 
+/// Upper capacity bound for retained staging and scratch buffers.
+const STAGE_CAP: usize = 64 * 1024;
+
+/// Drops an oversized scratch buffer so one huge page cannot pin excess memory
+/// or permanently disable zero-copy staging swaps.
+fn cap_scratch_buf(buf: &mut Vec<u8>) {
+	if buf.capacity() > STAGE_CAP {
+		buf.clear();
+		buf.shrink_to_fit();
+	}
+}
+
 /// Small pool of reusable staging buffers handed from the packer thread to the
 /// owning `Scrollback` so background packing performs zero per-page heap
 /// allocations in steady state.
@@ -163,16 +177,26 @@ impl PageSlab {
 static STAGE_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 #[cfg(native)]
-fn take_stage_buf() -> Vec<u8> {
-	let mut buf = STAGE_POOL.lock().pop().unwrap_or_default();
-	buf.clear();
-	buf
+fn take_stage_buf(min_cap: usize) -> Vec<u8> {
+	let popped = STAGE_POOL.lock().pop();
+	if let Some(mut buf) = popped {
+		buf.clear();
+		if buf.capacity() < min_cap {
+			buf.reserve_exact(min_cap.max(4096));
+		}
+		return buf;
+	}
+	if min_cap > 0 {
+		Vec::with_capacity(min_cap.max(4096))
+	} else {
+		Vec::new()
+	}
 }
 
 #[cfg(native)]
 fn return_stage_buf(mut buf: Vec<u8>) {
 	buf.clear();
-	if buf.capacity() > 64 * 1024 {
+	if buf.capacity() > STAGE_CAP {
 		return;
 	}
 	let mut pool = STAGE_POOL.lock();
@@ -202,6 +226,15 @@ struct Pending {
 	/// The cell buffers of lines packed in place, until [`Packed::poll`]
 	/// hands them back.
 	spares: Vec<Buffer>,
+}
+
+#[cfg(native)]
+impl Drop for Pending {
+	fn drop(&mut self) {
+		if let Some(slot) = self.slot.take() {
+			let _ = slot.cancel_for_eviction(false);
+		}
+	}
 }
 
 /// Shared hand-off state between a [`Packed`] page and the packer thread:
@@ -239,6 +272,9 @@ enum SlotState {
 	Queued(Vec<Line>),
 	/// Taken by the packer thread and currently being encoded.
 	Running,
+	/// Evicted or dropped while [`Self::Running`]; [`Slot::finish`] recycles
+	/// its staging buffer back to [`STAGE_POOL`] instead of publishing `Done`.
+	Cancelled,
 	/// Finished; ready for [`Packed::poll`] or [`Packed::resolved`].
 	Done(Vec<u8>, Codec, Vec<Buffer>),
 	/// Already consumed by [`Packed::poll`].
@@ -270,9 +306,20 @@ impl Slot {
 		None
 	}
 
-	/// Publishes the finished packed staging bytes and recycled cell buffers.
+	/// Publishes the finished packed staging bytes and recycled cell buffers,
+	/// or recycles the staging buffer immediately if the page was evicted
+	/// while the job was running.
 	fn finish(&self, bytes: Vec<u8>, codec: Codec, spares: Vec<Buffer>) {
 		let mut state = self.state.lock();
+		if matches!(*state, SlotState::Cancelled) {
+			*state = SlotState::Taken;
+			self.done.store(true, Ordering::Release);
+			self.wake.notify_all();
+			drop(state);
+			return_stage_buf(bytes);
+			drop(spares);
+			return;
+		}
 		*state = SlotState::Done(bytes, codec, spares);
 		self.done.store(true, Ordering::Release);
 		self.wake.notify_all();
@@ -316,10 +363,46 @@ impl Slot {
 		match std::mem::replace(&mut *state, SlotState::Taken) {
 			SlotState::Done(bytes, codec, spares) => Some((bytes, codec, spares)),
 			SlotState::Disconnected => panic!("scrollback packer disconnected"),
-			SlotState::Taken => panic!("scrollback packer slot polled twice"),
+			SlotState::Taken | SlotState::Cancelled => panic!("scrollback packer slot polled twice"),
 			other => {
 				*state = other;
 				None
+			},
+		}
+	}
+
+	/// Cancels a queued job before the packer thread starts it (returning its
+	/// unencoded lines as spare cell buffers when `collect_spares` is true),
+	/// marks a running job cancelled so [`Slot::finish`] recycles its staging
+	/// buffer to [`STAGE_POOL`], or reclaims a finished job's staging buffer
+	/// and spares when an evicted or cleared page is dropped before being
+	/// polled.
+	fn cancel_for_eviction(&self, collect_spares: bool) -> Vec<Buffer> {
+		let mut state = self.state.lock();
+		match std::mem::replace(&mut *state, SlotState::Taken) {
+			SlotState::Queued(lines) => {
+				self.done.store(true, Ordering::Release);
+				self.wake.notify_all();
+				drop(state);
+				if collect_spares {
+					lines.into_iter().map(Line::into_buffer).collect()
+				} else {
+					drop(lines);
+					Vec::new()
+				}
+			},
+			SlotState::Running => {
+				*state = SlotState::Cancelled;
+				Vec::new()
+			},
+			SlotState::Done(buf, _, spares) => {
+				drop(state);
+				return_stage_buf(buf);
+				if collect_spares { spares } else { Vec::new() }
+			},
+			other => {
+				*state = other;
+				Vec::new()
 			},
 		}
 	}
@@ -358,7 +441,7 @@ impl Slot {
 				},
 				SlotState::Disconnected => panic!("scrollback packer disconnected"),
 				SlotState::Running => self.wake.wait(&mut state),
-				SlotState::Queued(_) | SlotState::Taken => {
+				SlotState::Queued(_) | SlotState::Taken | SlotState::Cancelled => {
 					panic!("scrollback packer disconnected")
 				},
 			}
@@ -393,7 +476,7 @@ impl Slot {
 				},
 				SlotState::Disconnected => panic!("scrollback packer disconnected"),
 				SlotState::Running => self.wake.wait(&mut state),
-				SlotState::Queued(_) | SlotState::Taken => {
+				SlotState::Queued(_) | SlotState::Taken | SlotState::Cancelled => {
 					panic!("scrollback packer disconnected")
 				},
 			}
@@ -471,12 +554,17 @@ impl Packed {
 			}
 			#[cfg(wasm)]
 			{
-				let mut out = Vec::new();
-				if let Some(kind) = pack::compress_entropy_into(raw, raw.len(), &mut out) {
-					(slab.alloc(&out), codec.as_entropy(kind))
-				} else {
-					(slab.alloc(raw), codec.as_raw())
-				}
+				WASM_SCRATCH.with_borrow_mut(|s| {
+					let out = if let Some(kind) =
+						pack::compress_entropy_into(raw, raw.len(), &mut s.entropy_out)
+					{
+						(slab.alloc(&s.entropy_out), codec.as_entropy(kind))
+					} else {
+						(slab.alloc(raw), codec.as_raw())
+					};
+					s.trim();
+					out
+				})
 			}
 		} else {
 			(slab.alloc(raw), codec)
@@ -529,12 +617,23 @@ impl Packed {
 		self.data.get().map(|(bytes, _)| bytes.len())
 	}
 
-	/// Consumes this packed page and offers its backing [`Bytes`] slice back
-	/// to `slab` for zero-allocation FIFO recycling.
-	pub(super) fn recycle_into(mut self, slab: &mut PageSlab) {
+	/// Consumes this packed page, offering its backing [`Bytes`] slice back
+	/// to `slab` for zero-allocation FIFO recycling and reclaiming any
+	/// unpolled or cancelled-queued cell buffers.
+	pub(super) fn recycle_into(mut self, slab: &mut PageSlab) -> Vec<Buffer> {
 		if let Some((bytes, _)) = self.data.take() {
 			slab.recycle(bytes);
 		}
+		if let Some(mut pending) = self.pending.take() {
+			if !pending.spares.is_empty() {
+				return std::mem::take(&mut pending.spares);
+			}
+			#[cfg(native)]
+			if let Some(slot) = pending.slot.take() {
+				return slot.cancel_for_eviction(true);
+			}
+		}
+		Vec::new()
 	}
 
 	/// The packed lines, decoded (waiting for live work).
@@ -633,7 +732,10 @@ impl Packed {
 	/// recycled cell buffers. Panics on unresolved job disconnection.
 	pub(super) fn poll(&mut self, slab: &mut PageSlab) -> Option<Vec<Buffer>> {
 		if self.data.get().is_some() {
-			let spares = self.pending.take().map_or_default(|p| p.spares);
+			let spares = self
+				.pending
+				.take()
+				.map_or_default(|mut p| std::mem::take(&mut p.spares));
 			return Some(spares);
 		}
 		let slot = self
@@ -642,7 +744,9 @@ impl Packed {
 			.and_then(|p| p.slot.as_ref())
 			.expect("scrollback packer disconnected");
 		let (buf, codec, spares) = slot.try_take()?;
-		self.pending = None;
+		if let Some(mut pending) = self.pending.take() {
+			pending.slot = None;
+		}
 		let bytes = slab.alloc(&buf);
 		#[cfg(native)]
 		return_stage_buf(buf);
@@ -667,12 +771,15 @@ impl Packed {
 	#[cfg(feature = "bench")]
 	pub(super) fn finish(&mut self, slab: &mut PageSlab) -> Vec<Buffer> {
 		if self.data.get().is_some() {
-			return self.pending.take().map_or_default(|p| p.spares);
+			return self
+				.pending
+				.take()
+				.map_or_default(|mut p| std::mem::take(&mut p.spares));
 		}
-		let Some(pending) = self.pending.take() else {
+		let Some(mut pending) = self.pending.take() else {
 			return Vec::new();
 		};
-		let slot = pending.slot.expect("scrollback packer disconnected");
+		let slot = pending.slot.take().expect("scrollback packer disconnected");
 		let (bytes, codec, spares) = slot.finish_in(slab);
 		let _ = self.data.set((bytes, codec));
 		spares
@@ -738,24 +845,29 @@ fn pack_live_with<R>(lines: &[Line], effort: Effort, emit: impl FnOnce(&[u8], Co
 	}
 	#[cfg(wasm)]
 	{
-		let mut w = Writer::default();
-		let used_live = pack::encode_live(&mut w, lines);
-		let base = if used_live { Codec::Live } else { Codec::Wire };
-		let lz4 = base.as_lz4().compress(&w.0);
-		if lz4.len() <= w.0.len() * 7 / 8 {
-			return emit(&lz4, base.as_lz4());
-		}
-		let budget = lz4.len().min(w.0.len());
-		let mut ent = Vec::new();
-		if effort == Effort::Full
-			&& let Some(kind) = pack::compress_entropy_into(&w.0, budget, &mut ent)
-		{
-			return emit(&ent, base.as_entropy(kind));
-		}
-		if lz4.len() < w.0.len() {
-			return emit(&lz4, base.as_lz4());
-		}
-		emit(&w.0, base)
+		WASM_SCRATCH.with_borrow_mut(|s| {
+			s.raw.0.clear();
+			let used_live = pack::encode_live(&mut s.raw, lines);
+			let base = if used_live { Codec::Live } else { Codec::Wire };
+			let raw = &s.raw.0;
+			let lz4 = base.as_lz4().compress(raw);
+			let out = if lz4.len() <= raw.len() * 7 / 8 {
+				emit(&lz4, base.as_lz4())
+			} else {
+				let budget = lz4.len().min(raw.len());
+				if effort == Effort::Full
+					&& let Some(kind) = pack::compress_entropy_into(raw, budget, &mut s.entropy_out)
+				{
+					emit(&s.entropy_out, base.as_entropy(kind))
+				} else if lz4.len() < raw.len() {
+					emit(&lz4, base.as_lz4())
+				} else {
+					emit(raw, base)
+				}
+			};
+			s.trim();
+			out
+		})
 	}
 }
 
@@ -767,12 +879,72 @@ fn pack_live_standalone(lines: &[Line], effort: Effort) -> (Bytes, Codec) {
 	pack_live_with(lines, effort, |slice, codec| (Bytes::copy_from_slice(slice), codec))
 }
 
+/// Packs `lines` on the packer thread into a recycled staging buffer from
+/// [`STAGE_POOL`], swapping the winning scratch buffer directly on entropy or
+/// uncompressed outcomes to avoid an extra page copy while keeping `s.lz4_out`
+/// pre-sized in [`SCRATCH`].
 #[cfg(native)]
 fn pack_live_staged(lines: &[Line], effort: Effort) -> (Vec<u8>, Codec) {
-	pack_live_with(lines, effort, |slice, codec| {
-		let mut stage = take_stage_buf();
-		stage.extend_from_slice(slice);
-		(stage, codec)
+	let _span = tracing::trace_span!("scrollback_pack", lines = lines.len()).entered();
+	SCRATCH.with_borrow_mut(|s| {
+		s.raw.0.clear();
+		let used_live = pack::encode_live(&mut s.raw, lines);
+		let base = if used_live { Codec::Live } else { Codec::Wire };
+		let raw_len = s.raw.0.len();
+		let mut lz4_len = None;
+		if pack::looks_compressible(&s.raw.0)
+			&& let Some(lz4) = pack::compress_fast_lz4_into(
+				&s.raw.0,
+				&mut s.lz4_out,
+				&mut s.fast_table,
+				&mut s.lz4_large,
+			) {
+			if lz4.len() <= raw_len * 7 / 8 {
+				let mut stage = take_stage_buf(lz4.len());
+				stage.extend_from_slice(lz4);
+				cap_scratch_buf(&mut s.raw.0);
+				return (stage, base.as_lz4());
+			}
+			if lz4.len() < raw_len {
+				lz4_len = Some(lz4.len());
+			}
+		}
+		let budget = lz4_len.unwrap_or(raw_len);
+		if effort == Effort::Full
+			&& let Some(kind) = pack::compress_entropy_into(&s.raw.0, budget, &mut s.entropy_out)
+		{
+			let stage = if s.entropy_out.capacity() <= STAGE_CAP {
+				let mut next = take_stage_buf(0);
+				std::mem::swap(&mut s.entropy_out, &mut next);
+				next
+			} else {
+				let mut stage = take_stage_buf(s.entropy_out.len());
+				stage.extend_from_slice(&s.entropy_out);
+				s.entropy_out = take_stage_buf(0);
+				stage
+			};
+			cap_scratch_buf(&mut s.raw.0);
+			return (stage, base.as_entropy(kind));
+		}
+		if let Some(n) = lz4_len {
+			let mut stage = take_stage_buf(n);
+			stage.extend_from_slice(&s.lz4_out[..n]);
+			cap_scratch_buf(&mut s.raw.0);
+			cap_scratch_buf(&mut s.entropy_out);
+			return (stage, base.as_lz4());
+		}
+		let stage = if s.raw.0.capacity() <= STAGE_CAP {
+			let mut next = take_stage_buf(raw_len);
+			std::mem::swap(&mut s.raw.0, &mut next);
+			next
+		} else {
+			let mut stage = take_stage_buf(raw_len);
+			stage.extend_from_slice(&s.raw.0);
+			s.raw.0 = take_stage_buf(0);
+			stage
+		};
+		cap_scratch_buf(&mut s.entropy_out);
+		(stage, base)
 	})
 }
 
@@ -801,15 +973,18 @@ fn compress_to_smallest(raw: &[u8], base: Codec) -> (Bytes, Codec) {
 	{
 		let lz4 = base.as_lz4().compress(raw);
 		let budget = lz4.len().min(raw.len());
-		let mut ent = Vec::new();
-		if let Some(kind) = pack::compress_entropy_into(raw, budget, &mut ent) {
-			return (Bytes::from(ent), base.as_entropy(kind));
-		}
-		if lz4.len() < raw.len() {
-			(Bytes::from(lz4.into_vec()), base.as_lz4())
-		} else {
-			(Bytes::copy_from_slice(raw), base)
-		}
+		WASM_SCRATCH.with_borrow_mut(|s| {
+			let out = if let Some(kind) = pack::compress_entropy_into(raw, budget, &mut s.entropy_out)
+			{
+				(Bytes::copy_from_slice(&s.entropy_out), base.as_entropy(kind))
+			} else if lz4.len() < raw.len() {
+				(Bytes::from(lz4.into_vec()), base.as_lz4())
+			} else {
+				(Bytes::copy_from_slice(raw), base)
+			};
+			s.trim();
+			out
+		})
 	}
 }
 
@@ -853,9 +1028,13 @@ fn deflate_live(bytes: &[u8], codec: Codec, strip_links: bool) -> Result<Box<[u8
 		if !strip_links && codec.is_wire() {
 			return Ok(Codec::Deflate.compress(raw));
 		}
-		let mut wire = Vec::new();
-		pack::live_to_wire_ex(raw, codec, &mut wire, strip_links)?;
-		Ok(Codec::Deflate.compress(&wire))
+		WASM_SCRATCH.with_borrow_mut(|s| {
+			s.wire.clear();
+			let res = pack::live_to_wire_ex(raw, codec, &mut s.wire, strip_links)
+				.map(|()| Codec::Deflate.compress(&s.wire));
+			s.trim();
+			res
+		})
 	}
 }
 
@@ -1068,6 +1247,32 @@ thread_local! {
 	static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
+#[cfg(wasm)]
+#[derive(Default)]
+struct WasmScratch {
+	/// Encoded [`Codec::Live`] bytes before compression/slab copy.
+	raw:         Writer,
+	/// Reusable Huffman / UTF-8 bitpack output buffer.
+	entropy_out: Vec<u8>,
+	/// Transcoded wire bytes during snapshot saves.
+	wire:        Vec<u8>,
+}
+
+#[cfg(wasm)]
+impl WasmScratch {
+	fn trim(&mut self) {
+		cap_scratch_buf(&mut self.raw.0);
+		cap_scratch_buf(&mut self.entropy_out);
+		cap_scratch_buf(&mut self.wire);
+	}
+}
+
+#[cfg(wasm)]
+thread_local! {
+	/// Per-thread packing and snapshot-transcoding scratch buffers on wasm32.
+	static WASM_SCRATCH: RefCell<WasmScratch> = RefCell::default();
+}
+
 /// Waits for all pages handed to the packers; benchmarks run in isolation.
 #[cfg(any(test, feature = "bench"))]
 pub(super) fn settle() {
@@ -1124,40 +1329,52 @@ fn send_batch(pages: Vec<Vec<Line>>, slab: &mut PageSlab) -> Vec<Packed> {
 			.map(|p| Packed::here_in(p, slab))
 			.collect();
 	};
-	let mut out: Vec<Option<Packed>> = Vec::with_capacity(pages.len());
-	let mut queued_jobs = Vec::with_capacity(pages.len());
-	let mut overflow = Vec::new();
-	for (idx, lines) in pages.into_iter().enumerate() {
-		if packer.waiting.fetch_add(1, Ordering::Relaxed) >= BACKLOG {
-			packer.waiting.fetch_sub(1, Ordering::Relaxed);
-			out.push(None);
-			overflow.push((idx, lines));
-		} else {
+	// Reserve up to `BACKLOG` waiting slots in one CAS loop instead of
+	// bouncing `waiting` per overflow page.
+	let admit = {
+		let mut cur = packer.waiting.load(Ordering::Relaxed);
+		loop {
+			let take = pages.len().min(BACKLOG.saturating_sub(cur));
+			if take == 0 {
+				break 0;
+			}
+			match packer.waiting.compare_exchange_weak(
+				cur,
+				cur + take,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				Ok(_) => break take,
+				Err(next) => cur = next,
+			}
+		}
+	};
+	let mut out = Vec::with_capacity(pages.len());
+	let mut iter = pages.into_iter();
+	if admit > 0 {
+		let mut jobs: [Option<Job>; BACKLOG] = [const { None }; BACKLOG];
+		for (slot_job, lines) in jobs[..admit].iter_mut().zip(iter.by_ref().take(admit)) {
 			let slot = Slot::queued(lines);
-			queued_jobs
-				.push(Job { slot: Arc::clone(&slot), completion: packer.progress.begin() });
-			out.push(Some(Packed {
+			*slot_job =
+				Some(Job { slot: Arc::clone(&slot), completion: packer.progress.begin() });
+			out.push(Packed {
 				data:    OnceCell::new(),
 				pending: Some(Box::new(Pending { slot: Some(slot), spares: Vec::new() })),
-			}));
+			});
 		}
-	}
-	if !queued_jobs.is_empty() {
 		let wake = {
 			let mut state = queue.inner.lock();
-			state.jobs.extend(queued_jobs);
+			state.jobs.extend(jobs.into_iter().take(admit).flatten());
 			state.sleepers > 0
 		};
 		if wake {
 			queue.has_work.notify_one();
 		}
 	}
-	for (idx, lines) in overflow {
-		out[idx] = Some(Packed::here_in(lines, slab));
+	for lines in iter {
+		out.push(Packed::here_in(lines, slab));
 	}
-	out.into_iter()
-		.map(|packed| packed.expect("every batch page was populated"))
-		.collect()
+	out
 }
 
 /// No threads: the page packs in place.
@@ -1339,5 +1556,89 @@ mod tests {
 			assert_eq!(got.decode_lines().expect("valid"), *expected);
 		}
 		settle();
+	}
+
+	#[test]
+	fn pack_live_staged_bounds_oversized_scratch_and_take_reserves() {
+		STAGE_POOL.lock().clear();
+		return_stage_buf(Vec::with_capacity(4096));
+		let buf = take_stage_buf(16 * 1024);
+		assert!(buf.capacity() >= 16 * 1024);
+		return_stage_buf(buf);
+
+		// Oversized page exceeding `STAGE_CAP` must not pin oversized `SCRATCH`
+		// buffers or permanently disable zero-copy swap.
+		let huge_line = Line::from_cells(
+			(0..2000)
+				.map(|i| Cell::text(char::from(b'!' + (i % 90) as u8), Default::default(), 0))
+				.collect(),
+		);
+		let huge_pages = vec![huge_line; 64];
+		let (staged, _codec) = pack_live_staged(&huge_pages, Effort::Full);
+		assert!(!staged.is_empty());
+		SCRATCH.with_borrow(|s| {
+			assert!(s.raw.0.capacity() <= STAGE_CAP, "raw scratch bounded");
+			assert!(s.entropy_out.capacity() <= STAGE_CAP, "entropy scratch bounded");
+		});
+	}
+
+	#[test]
+	fn evicting_queued_or_done_page_cancels_and_reclaims_buffers() {
+		let mut slab = PageSlab::default();
+		let lines = vec![Line::blank(80, Color::Indexed(3)); 4];
+		let slot = Slot::queued(lines.clone());
+		let packed = Packed {
+			data:    OnceCell::new(),
+			pending: Some(Box::new(Pending { slot: Some(Arc::clone(&slot)), spares: Vec::new() })),
+		};
+		let returned = packed.recycle_into(&mut slab);
+		assert_eq!(returned.len(), 4);
+		assert!(returned.iter().all(|(cells, _)| cells.len() == 80));
+		assert!(slot.take_queued().is_none(), "cancelled job is skipped by worker");
+
+		// A finished but unpolled page hands back its spares and returns its
+		// staging buffer on eviction.
+		let (done_slot, done_packed) = taken();
+		let spares: Vec<Buffer> = lines.into_iter().map(Line::into_buffer).collect();
+		done_slot.finish(vec![1, 2, 3, 4], Codec::Live, spares);
+		let reclaimed = done_packed.recycle_into(&mut slab);
+		assert_eq!(reclaimed.len(), 4);
+		assert!(matches!(*done_slot.state.lock(), SlotState::Taken));
+
+		// Dropping a queued page without `recycle_into` (e.g.
+		// `Scrollback::clear`) still cancels the queued job before the worker
+		// starts it.
+		let drop_slot = Slot::queued(vec![Line::blank(8, Color::Indexed(1)); 2]);
+		let drop_packed = Packed {
+			data:    OnceCell::new(),
+			pending: Some(Box::new(Pending {
+				slot:   Some(Arc::clone(&drop_slot)),
+				spares: Vec::new(),
+			})),
+		};
+		drop(drop_packed);
+		assert!(drop_slot.take_queued().is_none(), "dropped queued job is cancelled");
+
+		// Evicting a `Running` job transitions it to `Cancelled`, and
+		// `Slot::finish` recycles the staging buffer back into `STAGE_POOL`.
+		let (running_slot, running_packed) = taken();
+		assert!(running_packed.recycle_into(&mut slab).is_empty());
+		assert!(matches!(*running_slot.state.lock(), SlotState::Cancelled));
+		// Ensure `STAGE_POOL` has room even if parallel tests returned buffers.
+		{
+			let mut pool = STAGE_POOL.lock();
+			if pool.len() >= BACKLOG + PACKERS + 2 {
+				pool.pop();
+			}
+		}
+		let sentinel_cap = 23_456;
+		let stage_buf = Vec::with_capacity(sentinel_cap);
+		let actual_cap = stage_buf.capacity();
+		running_slot.finish(stage_buf, Codec::Live, Vec::new());
+		assert!(matches!(*running_slot.state.lock(), SlotState::Taken));
+		assert!(
+			STAGE_POOL.lock().iter().any(|b| b.capacity() == actual_cap),
+			"evicted running job must recycle its staging buffer into STAGE_POOL"
+		);
 	}
 }
