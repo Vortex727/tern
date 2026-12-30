@@ -438,106 +438,21 @@ impl Repo {
 
 	/// Returns the current `HEAD` commit SHA, or `"UNBORN"` on an unborn branch.
 	///
-	/// Resolves `.git/HEAD` (loose refs and `packed-refs`, including linked
-	/// worktrees) in-process to avoid spawning `git rev-parse` on blame cache
-	/// hits, falling back to `git rev-parse --verify HEAD` only when the
-	/// repository uses an unsupported ref backend (such as reftable).
+	/// Resolves `HEAD` in-process via [`stencil_vcs::git::GitRepo::head_sha`]
+	/// to avoid spawning `git rev-parse` on blame cache hits, falling back to
+	/// `git rev-parse --verify HEAD` when discovery or ref reading fails.
 	pub fn head_oid(&self) -> String {
-		if let Some(oid) = resolve_head_in_process(&self.root) {
-			return oid;
-		}
-		self
-			.git(&["rev-parse", "--verify", "HEAD"])
-			.map_or_else(|_| String::from("UNBORN"), |s| s.trim().to_owned())
-	}
-}
-
-/// Resolves `HEAD` in-process by reading `.git/HEAD`, loose refs, and
-/// `packed-refs` (handling linked worktrees via `commondir`).
-///
-/// Returns `Some(oid)` for a valid commit SHA, `Some("UNBORN")` for an unborn
-/// branch, or `None` if `.git` cannot be located, uses a non-files ref
-/// backend (e.g. `reftable`), or encounters a non-`NotFound` I/O error,
-/// letting callers fall back to `git rev-parse`.
-#[cfg(native)]
-fn resolve_head_in_process(root: &Path) -> Option<String> {
-	let git_dir = crate::read::resolve_git_dir(root)?;
-	if git_dir.join("reftable").is_dir() {
-		return None;
-	}
-	let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
-		Ok(text) => {
-			let rel = text.trim();
-			if rel.is_empty() {
-				git_dir.clone()
-			} else {
-				let joined = git_dir.join(rel);
-				joined.canonicalize().unwrap_or(joined)
-			}
-		},
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
-		Err(_) => return None,
-	};
-	if common_dir.join("reftable").is_dir() {
-		return None;
-	}
-	let mut target = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-	for _ in 0..8 {
-		let line = target.trim();
-		if is_hex_oid(line.as_bytes()) {
-			return Some(line.to_owned());
-		}
-		let ref_name = line.strip_prefix("ref:")?.trim();
-		if ref_name.is_empty()
-			|| ref_name == "refs/heads/.invalid"
-			|| ref_name.starts_with('/')
-			|| ref_name.contains("..")
-			|| ref_name.contains('\\')
+		match self
+			.vcs()
+			.and_then(|vcs| vcs.head_sha().map_err(GitError::from))
 		{
-			return None;
+			Ok(Some(oid)) => oid,
+			Ok(None) => String::from("UNBORN"),
+			Err(_) => self
+				.git(&["rev-parse", "--verify", "HEAD"])
+				.map_or_else(|_| String::from("UNBORN"), |s| s.trim().to_owned()),
 		}
-		match std::fs::read_to_string(git_dir.join(ref_name)) {
-			Ok(loose) => {
-				target = loose;
-				continue;
-			},
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
-			Err(_) => return None,
-		}
-		if common_dir != git_dir {
-			match std::fs::read_to_string(common_dir.join(ref_name)) {
-				Ok(loose) => {
-					target = loose;
-					continue;
-				},
-				Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
-				Err(_) => return None,
-			}
-		}
-		let ref_bytes = ref_name.as_bytes();
-		match std::fs::read(common_dir.join("packed-refs")) {
-			Ok(packed) => {
-				for raw in packed.split(|&b| b == b'\n') {
-					let raw = raw.trim_ascii();
-					if raw.is_empty() || raw.starts_with(b"#") || raw.starts_with(b"^") {
-						continue;
-					}
-					let Some(space) = raw.iter().position(|&b| b == b' ') else {
-						continue;
-					};
-					let oid = &raw[..space];
-					let name = &raw[space + 1..];
-					if name == ref_bytes && is_hex_oid(oid) {
-						return std::str::from_utf8(oid).ok().map(str::to_owned);
-					}
-				}
-			},
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
-			Err(_) => return None,
-		}
-		return Some(String::from("UNBORN"));
 	}
-	None
 }
 
 /// Outcome of probing `:0:<rel_path>` in-process via `gix`.
@@ -556,14 +471,14 @@ enum IndexBlobProbe {
 /// Opens the repository with `gix` and loads the unverified worktree index,
 /// returning `None` for reftable or sparse-index repositories.
 #[cfg(native)]
-fn open_gix_index(root: &Path) -> Option<(gix::Repository, gix::index::File)> {
-	let git_dir = crate::read::resolve_git_dir(root)?;
-	if git_dir.join("reftable").is_dir() {
+fn open_gix_index(repo: &Repo) -> Option<(gix::Repository, gix::index::File)> {
+	let vcs = repo.vcs().ok()?;
+	if vcs.is_reftable() {
 		return None;
 	}
 	let gix_repo = gix::open::Options::isolated()
 		.with(gix::sec::Trust::Full)
-		.open(&git_dir)
+		.open(&vcs.info().git_entry_path)
 		.ok()?
 		.to_thread_local();
 	let index = gix::index::File::at_or_default(
@@ -603,8 +518,8 @@ const fn is_index_blob_mode(mode: gix::index::entry::Mode) -> bool {
 
 /// Resolves the stage-0 blob OID for `rel_path` in-process.
 #[cfg(native)]
-fn resolve_index_blob_oid_in_process(root: &Path, rel_path: &str) -> IndexOidLookup {
-	let Some((_gix_repo, index)) = open_gix_index(root) else {
+fn resolve_index_blob_oid_in_process(repo: &Repo, rel_path: &str) -> IndexOidLookup {
+	let Some((_gix_repo, index)) = open_gix_index(repo) else {
 		return IndexOidLookup::Fallback;
 	};
 	let entry = index.entry_by_path_and_stage(
@@ -620,7 +535,7 @@ fn resolve_index_blob_oid_in_process(root: &Path, rel_path: &str) -> IndexOidLoo
 /// Resolves the stage-0 blob OID for `rel_path`, returning `None` when absent.
 #[cfg(native)]
 fn index_blob_oid(repo: &Repo, rel_path: &str) -> Option<String> {
-	match resolve_index_blob_oid_in_process(&repo.root, rel_path) {
+	match resolve_index_blob_oid_in_process(repo, rel_path) {
 		IndexOidLookup::Found(oid) => return Some(oid),
 		IndexOidLookup::Missing => return None,
 		IndexOidLookup::Fallback => {},
@@ -636,8 +551,8 @@ fn index_blob_oid(repo: &Repo, rel_path: &str) -> Option<String> {
 /// Probes and reads `:0:<rel_path>` in-process, checking size before loading
 /// blob data and rejecting binary blobs.
 #[cfg(native)]
-fn probe_index_blob_in_process(root: &Path, rel_path: &str) -> IndexBlobProbe {
-	let Some((gix_repo, index)) = open_gix_index(root) else {
+fn probe_index_blob_in_process(repo: &Repo, rel_path: &str) -> IndexBlobProbe {
+	let Some((gix_repo, index)) = open_gix_index(repo) else {
 		return IndexBlobProbe::Fallback;
 	};
 	let Some(entry) = index
@@ -673,7 +588,7 @@ fn probe_index_blob_in_process(root: &Path, rel_path: &str) -> IndexBlobProbe {
 /// large, and `Err` when absent or unreadable.
 #[cfg(native)]
 fn read_index_blob_checked(repo: &Repo, rel_path: &str) -> Result<Option<Vec<u8>>, GitError> {
-	match probe_index_blob_in_process(&repo.root, rel_path) {
+	match probe_index_blob_in_process(repo, rel_path) {
 		IndexBlobProbe::Text(bytes) => return Ok(Some(bytes)),
 		IndexBlobProbe::Skipped => return Ok(None),
 		IndexBlobProbe::Missing => {
@@ -753,9 +668,13 @@ pub struct BlameCache {
 
 #[cfg(native)]
 struct BlameCacheInner {
-	entries: HashMap<BlameCacheKey, Arc<BlameFile>>,
-	order:   VecDeque<BlameCacheKey>,
-	cap:     usize,
+	entries:     HashMap<BlameCacheKey, Arc<BlameFile>>,
+	order:       VecDeque<BlameCacheKey>,
+	cap:         usize,
+	/// Monotonic generation bumped on mutable/file/repo invalidations so an
+	/// in-flight off-thread `Worktree`/`Index` blame never populates stale data
+	/// after a concurrent `Job::Op` invalidates the cache.
+	mutable_gen: u64,
 }
 
 #[cfg(native)]
@@ -765,11 +684,17 @@ impl BlameCache {
 	pub fn new(cap: usize) -> Self {
 		Self {
 			inner: Mutex::new(BlameCacheInner {
-				entries: HashMap::default(),
-				order:   VecDeque::new(),
-				cap:     cap.max(1),
+				entries:     HashMap::default(),
+				order:       VecDeque::new(),
+				cap:         cap.max(1),
+				mutable_gen: 0,
 			}),
 		}
+	}
+
+	/// Current mutable invalidation generation.
+	fn mutable_gen(&self) -> u64 {
+		self.inner.lock().mutable_gen
 	}
 
 	/// Looks up a cached blame file.
@@ -781,7 +706,16 @@ impl BlameCache {
 	/// Inserts `blame` under `key`, evicting any superseded mutable entry for
 	/// the same `(repo, path)` and evicting the oldest entry if full.
 	pub fn insert(&self, key: BlameCacheKey, blame: Arc<BlameFile>) {
+		self.insert_if_fresh(key, blame, None);
+	}
+
+	/// Inserts `blame` under `key` unless `expected_gen` is supplied and the
+	/// cache's `mutable_gen` advanced while the blame was computed off-thread.
+	fn insert_if_fresh(&self, key: BlameCacheKey, blame: Arc<BlameFile>, expected_gen: Option<u64>) {
 		let mut inner = self.inner.lock();
+		if expected_gen.is_some_and(|expected| inner.mutable_gen != expected) {
+			return;
+		}
 		if let Some(existing) = inner.entries.get_mut(&key) {
 			*existing = blame;
 			return;
@@ -817,6 +751,7 @@ impl BlameCache {
 	/// after saving edits to the file).
 	pub fn invalidate_file(&self, repo_root: &Path, rel_path: &str) {
 		let mut inner = self.inner.lock();
+		inner.mutable_gen = inner.mutable_gen.wrapping_add(1);
 		inner
 			.entries
 			.retain(|k, _| !(k.repo == repo_root && k.path == rel_path));
@@ -828,6 +763,7 @@ impl BlameCache {
 	/// Removes all cached blame entries for `repo_root`.
 	pub fn invalidate_repo(&self, repo_root: &Path) {
 		let mut inner = self.inner.lock();
+		inner.mutable_gen = inner.mutable_gen.wrapping_add(1);
 		inner.entries.retain(|k, _| k.repo != repo_root);
 		inner.order.retain(|k| k.repo != repo_root);
 	}
@@ -837,6 +773,7 @@ impl BlameCache {
 	/// staging, checkout, and branch operations.
 	pub fn invalidate_mutable(&self, repo_root: &Path) {
 		let mut inner = self.inner.lock();
+		inner.mutable_gen = inner.mutable_gen.wrapping_add(1);
 		let keep = |k: &BlameCacheKey| k.repo != repo_root || k.head.starts_with("COMMIT:");
 		inner.entries.retain(|k, _| keep(k));
 		inner.order.retain(keep);
@@ -850,6 +787,7 @@ impl BlameCache {
 		rel_path: &str,
 		rev: &Rev,
 	) -> Result<Arc<BlameFile>, GitError> {
+		let gen_before = matches!(rev, Rev::Worktree | Rev::Index).then(|| self.mutable_gen());
 		let Some(rev_key) = rev_cache_key(repo, rel_path, rev) else {
 			if matches!(rev, Rev::Index) {
 				return Err(GitError::Failed {
@@ -865,7 +803,7 @@ impl BlameCache {
 			return Ok(cached);
 		}
 		let parsed = Arc::new(repo.blame_at(rel_path, rev)?);
-		self.insert(key, Arc::clone(&parsed));
+		self.insert_if_fresh(key, Arc::clone(&parsed), gen_before);
 		Ok(parsed)
 	}
 }
@@ -1147,28 +1085,28 @@ filename src/main.rs
 			String::from_utf8_lossy(&out.stdout).trim().to_owned()
 		};
 		run(&["init", "-q"]);
-		assert_eq!(resolve_head_in_process(&dir).as_deref(), Some("UNBORN"));
+		let unborn_repo = Repo::open(&dir, GitConfig::default()).unwrap();
+		assert_eq!(unborn_repo.head_oid(), "UNBORN");
 
 		std::fs::write(dir.join("a.txt"), "one\n").unwrap();
 		run(&["add", "a.txt"]);
 		// Staged file on an unborn branch falls back to uncommitted blame.
-		let unborn_repo = Repo::open(&dir, GitConfig::default()).unwrap();
 		let b_unborn = unborn_repo.blame_at("a.txt", &Rev::Index).unwrap();
 		assert_eq!(b_unborn.lines.len(), 1);
 		assert!(b_unborn.line_commit_1based(1).unwrap().1.uncommitted);
 
 		run(&["commit", "-q", "-m", "first"]);
 		let c1 = run(&["rev-parse", "HEAD"]);
-		assert_eq!(resolve_head_in_process(&dir).as_deref(), Some(c1.as_str()));
+		assert_eq!(unborn_repo.head_oid(), c1);
 
 		std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
 		run(&["add", "a.txt"]);
 		run(&["commit", "-q", "-m", "second"]);
 		let c2 = run(&["rev-parse", "HEAD"]);
 
-		// Verify packed-refs resolution in-process as well.
+		// Verify packed-refs resolution via Repo::head_oid as well.
 		run(&["pack-refs", "--all"]);
-		assert_eq!(resolve_head_in_process(&dir).as_deref(), Some(c2.as_str()));
+		assert_eq!(unborn_repo.head_oid(), c2);
 
 		// Stage a 3rd line in index and add a 4th line only in worktree.
 		std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
@@ -1333,42 +1271,61 @@ filename src/main.rs
 
 	#[cfg(native)]
 	#[test]
-	fn resolve_head_in_process_guards_reftable_invalid_and_non_utf8_packed_refs() {
+	fn head_oid_handles_unborn_non_utf8_packed_refs_and_linked_worktrees() {
+		use std::process::Command;
+
 		let base =
 			std::env::temp_dir().join(format!("stencil-git-blame-head-guards-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&base);
+		let main_dir = base.join("main");
+		std::fs::create_dir_all(&main_dir).unwrap();
+		let run = |cwd: &Path, args: &[&str]| {
+			let out = Command::new("git")
+				.args(args)
+				.current_dir(cwd)
+				.env("GIT_AUTHOR_NAME", "Tester")
+				.env("GIT_AUTHOR_EMAIL", "t@example.com")
+				.env("GIT_COMMITTER_NAME", "Tester")
+				.env("GIT_COMMITTER_EMAIL", "t@example.com")
+				.output()
+				.unwrap();
+			assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+			String::from_utf8_lossy(&out.stdout).trim().to_owned()
+		};
+
+		run(&main_dir, &["init", "-q", "-b", "main"]);
+		let repo = Repo::open(&main_dir, GitConfig::default()).unwrap();
+		assert_eq!(repo.head_oid(), "UNBORN");
+
+		std::fs::write(main_dir.join("a.txt"), "one\n").unwrap();
+		run(&main_dir, &["add", "a.txt"]);
+		run(&main_dir, &["commit", "-q", "-m", "first"]);
+		let expected_oid = run(&main_dir, &["rev-parse", "HEAD"]);
+
+		// Linked worktree resolves HEAD via GitRepo (both born and unborn).
+		let wt_dir = base.join("linked");
+		run(&main_dir, &["worktree", "add", "-b", "wt", wt_dir.to_str().unwrap()]);
+		let wt_repo = Repo::open(&wt_dir, GitConfig::default()).unwrap();
+		assert_eq!(wt_repo.head_oid(), expected_oid);
+
+		// Staged file in linked worktree works through open_gix_index(&Repo).
+		std::fs::write(wt_dir.join("a.txt"), "one\ntwo\n").unwrap();
+		run(&wt_dir, &["add", "a.txt"]);
+		let wt_blame = wt_repo.blame_at("a.txt", &Rev::Index).unwrap();
+		assert_eq!(wt_blame.lines.len(), 2);
+		assert!(wt_blame.line_commit_1based(2).unwrap().1.uncommitted);
+
+		run(&wt_dir, &["checkout", "--orphan", "unborn-wt"]);
+		assert_eq!(wt_repo.head_oid(), "UNBORN");
 
 		// Non-UTF-8 ref in packed-refs does not break lookup of HEAD's ref.
-		let repo_packed = base.join("packed-non-utf8");
-		std::fs::create_dir_all(repo_packed.join(".git/refs/heads")).unwrap();
-		std::fs::write(repo_packed.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-		let expected_oid = "1234567890abcdef1234567890abcdef12345678";
-		let mut packed = Vec::new();
-		packed.extend_from_slice(b"# pack-refs with: peeled fully-peeled sorted\n");
+		run(&main_dir, &["pack-refs", "--all", "--prune"]);
+		let packed_path = main_dir.join(".git/packed-refs");
+		let mut packed = std::fs::read(&packed_path).unwrap();
 		packed
 			.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/bad-\xff-ref\n");
-		packed.extend_from_slice(format!("{expected_oid} refs/heads/main\n").as_bytes());
-		std::fs::write(repo_packed.join(".git/packed-refs"), &packed).unwrap();
-		assert_eq!(resolve_head_in_process(&repo_packed).as_deref(), Some(expected_oid));
-
-		// `refs/heads/.invalid` returns None so callers fall back to git.
-		let repo_invalid = base.join("invalid-ref");
-		std::fs::create_dir_all(repo_invalid.join(".git")).unwrap();
-		std::fs::write(repo_invalid.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
-		assert_eq!(resolve_head_in_process(&repo_invalid), None);
-
-		// `reftable` directory in git_dir returns None.
-		let repo_reftable = base.join("reftable");
-		std::fs::create_dir_all(repo_reftable.join(".git/reftable")).unwrap();
-		std::fs::write(repo_reftable.join(".git/HEAD"), format!("{expected_oid}\n")).unwrap();
-		assert_eq!(resolve_head_in_process(&repo_reftable), None);
-
-		// Non-NotFound I/O error on packed-refs (e.g. directory) returns None
-		// instead of falsely reporting UNBORN.
-		let repo_io_err = base.join("packed-is-dir");
-		std::fs::create_dir_all(repo_io_err.join(".git/packed-refs")).unwrap();
-		std::fs::write(repo_io_err.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-		assert_eq!(resolve_head_in_process(&repo_io_err), None);
+		std::fs::write(&packed_path, &packed).unwrap();
+		assert_eq!(repo.head_oid(), expected_oid);
 
 		let _ = std::fs::remove_dir_all(&base);
 	}
@@ -1418,6 +1375,21 @@ filename src/main.rs
 		// Staged binary blob is guarded and returns an empty BlameFile.
 		let binary_blame = cache.get_or_load_at(&repo, "bin.dat", &Rev::Index).unwrap();
 		assert!(binary_blame.lines.is_empty());
+
+		// A concurrent mutable invalidation prevents an in-flight blame from
+		// re-inserting stale data under the old generation.
+		let gen_before = cache.mutable_gen();
+		cache.invalidate_mutable(&repo.root);
+		let stale_key = BlameCacheKey {
+			repo: repo.root.clone(),
+			path: String::from("a.txt"),
+			head: String::from("WT:stale"),
+		};
+		cache.insert_if_fresh(stale_key.clone(), Arc::new(BlameFile::default()), Some(gen_before));
+		assert!(cache.get(&stale_key).is_none());
+		let fresh_gen = cache.mutable_gen();
+		cache.insert_if_fresh(stale_key.clone(), Arc::new(BlameFile::default()), Some(fresh_gen));
+		assert!(cache.get(&stale_key).is_some());
 
 		let _ = std::fs::remove_dir_all(&dir);
 	}

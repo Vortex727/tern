@@ -494,7 +494,7 @@
 		}
 	}
 
-	/* inline git blame: split column header alignment, narrow hide, and deleted-row neutrality */
+	/* inline git blame: split column header alignment and deleted-row neutrality */
 	.gb-surface {
 		.kd-view.split.blame .kd-col.n {
 			padding-left: calc(12px + 108px);
@@ -502,16 +502,6 @@
 		.kd-r.del .kd-bl {
 			background: var(--bg-3);
 			color: var(--t4);
-		}
-	}
-	@container kd-view (width < 960px) {
-		.gb-surface .kd-view.split.blame {
-			.kd-col.n {
-				padding-left: 12px;
-			}
-			.kd-r.sp .kd-bl {
-				display: none;
-			}
 		}
 	}
 

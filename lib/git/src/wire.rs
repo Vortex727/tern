@@ -420,6 +420,7 @@ mod tests {
 				path:     "x".into(),
 				commits:  Vec::new(),
 				changes:  vec![Some(Change::Modified)],
+				paths:    vec![("x".into(), Some("old_x".into()))],
 				has_more: true,
 			},
 			Event::Blame {
@@ -523,6 +524,7 @@ mod tests {
 			path:     "src/a.rs".into(),
 			commits:  Vec::new(),
 			changes:  Vec::new(),
+			paths:    Vec::new(),
 			has_more: false,
 		});
 	}

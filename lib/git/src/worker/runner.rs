@@ -137,15 +137,44 @@ struct Queue {
 	ready:   Condvar,
 }
 
+/// Single-active latest-wins slot for off-thread `Job::Blame` execution.
+///
+/// At most one `git blame` runs per repository at a time on the utility pool,
+/// keeping `git-worker` unblocked while preventing rapid stepping from spawning
+/// a pileup of concurrent `git blame` subprocesses.
+#[derive(Default)]
+struct BlameSlot {
+	latest_ticket: u64,
+	pending:       Option<(u64, Repo, String, crate::model::Rev)>,
+	running:       bool,
+	closed:        bool,
+}
+
+/// Resets [`BlameSlot::running`] if the utility-pool task unwinds via panic.
+struct BlameRunningGuard {
+	slot:  Arc<Mutex<BlameSlot>>,
+	armed: bool,
+}
+
+impl Drop for BlameRunningGuard {
+	fn drop(&mut self) {
+		if self.armed {
+			self.slot.lock().running = false;
+		}
+	}
+}
+
 /// Handle to one repository's git thread; dropping it stops the thread
 /// after its current job.
 pub struct Worker {
 	/// Jobs for the thread.
-	queue: Arc<Queue>,
+	queue:      Arc<Queue>,
+	/// Latest-wins off-thread blame slot; marked closed on drop.
+	blame_slot: Arc<Mutex<BlameSlot>>,
 	/// Events for the UI.
-	inbox: Inbox,
+	inbox:      Inbox,
 	/// The last ticket handed out.
-	next:  AtomicU64,
+	next:       AtomicU64,
 }
 
 impl Worker {
@@ -161,6 +190,7 @@ impl Worker {
 		wake: stencil_thread::Wake,
 	) -> Self {
 		let queue = Arc::new(Queue::default());
+		let blame_slot = Arc::new(Mutex::new(BlameSlot::default()));
 		let inbox = Inbox::default();
 		let own = Arc::downgrade(&queue);
 		let mut runner = Runner {
@@ -178,6 +208,7 @@ impl Worker {
 					queue.ready.notify_one();
 				}
 			}),
+			blame_slot: Arc::clone(&blame_slot),
 			inbox: Arc::clone(&inbox),
 			wake,
 		};
@@ -188,7 +219,7 @@ impl Worker {
 				runner.serve();
 			})
 			.expect("spawn the git-worker thread");
-		Self { queue, inbox, next: AtomicU64::new(0) }
+		Self { queue, blame_slot, inbox, next: AtomicU64::new(0) }
 	}
 
 	/// Queues `job`; returns its ticket (monotonic, per worker). Events carry
@@ -263,6 +294,11 @@ const fn kind(job: &Job) -> &'static str {
 
 impl Drop for Worker {
 	fn drop(&mut self) {
+		{
+			let mut slot = self.blame_slot.lock();
+			slot.closed = true;
+			slot.pending = None;
+		}
 		self.queue.pending.lock().closed = true;
 		self.queue.ready.notify_one();
 	}
@@ -309,26 +345,28 @@ enum Paint {
 /// The git thread's state.
 struct Runner {
 	/// The repository and call settings.
-	repo:      Repo,
+	repo:       Repo,
 	/// The job queue (a newer diff cancels a streaming one).
-	queue:     Arc<Queue>,
+	queue:      Arc<Queue>,
 	/// Where snapshots are cached, if anywhere.
-	cache:     Option<cache::Writer>,
+	cache:      Option<cache::Writer>,
 	/// Commits per snapshot.
-	limit:     usize,
+	limit:      usize,
 	/// The refs digest of the last real snapshot.
-	refs_sig:  Option<u64>,
+	refs_sig:   Option<u64>,
 	/// The counted linked worktrees of the last complete snapshot.
-	linked:    HashMap<PathBuf, Linked>,
+	linked:     HashMap<PathBuf, Linked>,
 	/// Last sweep of the watched ones, for missed events and indexes
 	/// outside their roots.
-	scanned:   Instant,
+	scanned:    Instant,
 	/// The repository's ovnfs checkouts as the last real snapshot read them.
-	checkouts: ovnfs::Checkouts,
+	checkouts:  ovnfs::Checkouts,
+	/// Single-active latest-wins slot for off-thread `Job::Blame` runs.
+	blame_slot: Arc<Mutex<BlameSlot>>,
 	/// Events for the UI.
-	inbox:     Inbox,
+	inbox:      Inbox,
 	/// Tells the UI to drain.
-	wake:      stencil_thread::Wake,
+	wake:       stencil_thread::Wake,
 }
 
 impl Runner {
@@ -337,6 +375,9 @@ impl Runner {
 		loop {
 			let mut pending = self.queue.pending.lock();
 			if pending.closed {
+				let mut slot = self.blame_slot.lock();
+				slot.closed = true;
+				slot.pending = None;
 				return;
 			}
 			if let Some((ticket, job)) = pending.pop() {
@@ -485,12 +526,71 @@ impl Runner {
 					path,
 					commits: history.commits,
 					changes: history.changes,
+					paths: history.paths,
 					has_more: history.has_more,
 				})
 				.map_err(|error| ("file history", error)),
-			Job::Blame { path, rev } => crate::blame::cached_blame_at(repo, &path, &rev)
-				.map(|blame| Event::Blame { path, rev, blame: Box::new((*blame).clone()) })
-				.map_err(|error| ("blame", error)),
+			Job::Blame { path, rev } => {
+				let should_spawn = {
+					let mut slot = self.blame_slot.lock();
+					if slot.closed {
+						return;
+					}
+					slot.latest_ticket = ticket;
+					slot.pending = Some((ticket, self.repo.clone(), path, rev));
+					if slot.running {
+						false
+					} else {
+						slot.running = true;
+						true
+					}
+				};
+				if should_spawn {
+					let blame_slot = Arc::clone(&self.blame_slot);
+					let inbox = Arc::clone(&self.inbox);
+					let wake = self.wake.clone();
+					stencil_thread::pool(Qos::Utility).spawn(move || {
+						let mut guard = BlameRunningGuard { slot: Arc::clone(&blame_slot), armed: true };
+						loop {
+							let (ticket, repo, path, rev) = {
+								let mut slot = blame_slot.lock();
+								if slot.closed {
+									slot.pending = None;
+									slot.running = false;
+									guard.armed = false;
+									return;
+								}
+								let Some(next) = slot.pending.take() else {
+									slot.running = false;
+									guard.armed = false;
+									return;
+								};
+								if next.0 != slot.latest_ticket {
+									continue;
+								}
+								next
+							};
+							let event = match crate::blame::cached_blame_at(&repo, &path, &rev) {
+								Ok(blame) => Event::Blame { path, rev, blame: Box::new((*blame).clone()) },
+								Err(error) => {
+									let error = error.to_string();
+									tracing::warn!(what = "blame", ticket, error = %redact(&error), "git read failed");
+									Event::Failed { what: "blame".into(), error }
+								},
+							};
+							let deliver = {
+								let slot = blame_slot.lock();
+								!slot.closed && slot.latest_ticket == ticket
+							};
+							if deliver {
+								inbox.lock().push_back((ticket, event));
+								wake.wake();
+							}
+						}
+					});
+				}
+				return;
+			},
 			Job::Patch { scope, agents } => read::patch(repo, &scope, PATCH_BYTES)
 				.map(|text| {
 					// One byte over the prompt's limit, so the prompt marks the cut.
@@ -811,5 +911,46 @@ mod tests {
 		assert_eq!(pending.pop(), Some((7, diff)));
 		assert_eq!(pending.pop(), Some((8, Job::Refresh)), "the view's refresh is answered");
 		assert_eq!(pending.pop(), None);
+	}
+
+	#[test]
+	fn blame_job_runs_on_background_pool_and_delivers_valid_ticket() {
+		let t = TempRepo::with_commit();
+		let wakes = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&wakes);
+		let worker = Worker::spawn(
+			t.repo.clone(),
+			None,
+			DEFAULT_LIMIT,
+			stencil_thread::Wake::new(move || {
+				counter.fetch_add(1, Ordering::SeqCst);
+			}),
+		);
+		let ticket = worker
+			.submit(Job::Blame { path: String::from("a.txt"), rev: crate::model::Rev::Worktree });
+		let events = drain_until(&worker, |events| events.iter().any(|(id, _)| *id == ticket));
+		let blame = events.iter().find_map(|(id, event)| match event {
+			Event::Blame { path, rev, blame }
+				if *id == ticket && path == "a.txt" && *rev == crate::model::Rev::Worktree =>
+			{
+				Some(blame)
+			},
+			_ => None,
+		});
+		assert!(blame.is_some_and(|b| !b.lines.is_empty()), "expected blame lines: {events:?}");
+		assert!(wakes.load(Ordering::SeqCst) >= 1);
+
+		// Burst of rapid blame requests coalesces to latest-wins cleanly.
+		let t1 = worker
+			.submit(Job::Blame { path: String::from("a.txt"), rev: crate::model::Rev::Worktree });
+		let t2 = worker
+			.submit(Job::Blame { path: String::from("a.txt"), rev: crate::model::Rev::Worktree });
+		let t3 = worker
+			.submit(Job::Blame { path: String::from("a.txt"), rev: crate::model::Rev::Worktree });
+		assert!(t1 < t2 && t2 < t3);
+		let burst = drain_until(&worker, |events| events.iter().any(|(id, _)| *id == t3));
+		assert!(burst.iter().any(|(id, event)| {
+			*id == t3 && matches!(event, Event::Blame { blame, .. } if !blame.lines.is_empty())
+		}));
 	}
 }

@@ -258,7 +258,8 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let blame_offered = kind.is_none()
 		&& !md_on
 		&& !doc.is_some_and(|d| d.binary)
-		&& !open.file.as_ref().is_some_and(|f| f.binary);
+		&& !open.file.as_ref().is_some_and(|f| f.binary)
+		&& super::body::blame_fits(app, id, open);
 	let blame_on = app.session.settings.git.diff_blame;
 
 	ui!(patch &mut app.ui, w =>
@@ -585,7 +586,10 @@ pub fn toggle_blame(app: &mut Tern, id: u64) {
 		settings.diff_blame
 	};
 	app.session.save_settings();
-	if on && !crate::view::phone::on(app) {
+	if on
+		&& !crate::view::phone::on(app)
+		&& open(app, id).is_some_and(|o| super::body::blame_fits(app, id, o))
+	{
 		git::with_repo(app, id, |repo, _| repo.load_blame());
 	}
 	app.render();

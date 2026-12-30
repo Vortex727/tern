@@ -245,6 +245,9 @@ pub enum Toggle {
 	/// Markdown diffs rendered.
 	#[op("rendered")]
 	Rendered,
+	/// Inline git blame in diffs and file views.
+	#[op("blame")]
+	Blame,
 }
 
 /// How `git whitespace` has diffs treat whitespace ([`Whitespace`]).
@@ -461,6 +464,7 @@ impl Git {
 					Toggle::Wrap => &mut prefs.diff_wrap,
 					Toggle::Tree => &mut prefs.path_tree,
 					Toggle::Rendered => &mut prefs.diff_markdown_rendered,
+					Toggle::Blame => &mut prefs.diff_blame,
 				};
 				*setting = on.on();
 				app.session.save_settings();
@@ -890,6 +894,7 @@ fn settled(app: &Tern) -> bool {
 			.is_none_or(|p| p.doc.is_some() || p.error.is_some() || p.unsupported)
 		&& repo.open.as_ref().is_none_or(|open| {
 			open_loaded(open)
+				&& blame_settled(app, id, repo, open)
 				&& match open.mode {
 					OpenMode::File => editor::settled(app, id),
 					OpenMode::Diff | OpenMode::History => {
@@ -899,6 +904,35 @@ fn settled(app: &Tern) -> bool {
 					},
 				}
 		})
+}
+
+/// Whether inline git blame for `open` is not needed or has loaded for its
+/// current revision.
+fn blame_settled(app: &Tern, id: u64, repo: &RepoSession, open: &Open) -> bool {
+	if !app.session.settings.git.diff_blame
+		|| crate::view::phone::on(app)
+		|| open.error.is_some()
+		|| !diff::blame_fits(app, id, open)
+	{
+		return true;
+	}
+	let blameable = match open.mode {
+		OpenMode::File => open
+			.file
+			.as_ref()
+			.is_some_and(|f| !f.binary && !f.text.is_empty()),
+		OpenMode::Diff | OpenMode::History => {
+			!diff::rendered::shown(app, id)
+				&& open.doc.as_ref().is_some_and(|d| {
+					!d.binary && d.assets.is_none() && d.rows.iter().any(|r| r.new.is_some())
+				})
+		},
+	};
+	if !blameable {
+		return true;
+	}
+	let rev = open.blame_rev();
+	open.blame_requested.as_ref() == Some(&rev) && !repo.blame_in_flight()
 }
 
 /// Whether the git block commands act on is [`settled`] and its whole
@@ -1153,6 +1187,8 @@ mod tests {
 			"git set split on",
 			"git set image-split on",
 			"git set tree off",
+			"git set blame on",
+			"git set blame off",
 			"git whitespace ignore-formatting",
 			"git ai staged",
 			"git tab changes",

@@ -370,26 +370,6 @@ fn count(repo: &Repo, base: &str, tip: &str) -> Result<u32, GitError> {
 	Ok(out.trim().parse().unwrap_or(0))
 }
 
-/// Resolves the `.git` metadata directory for `root` (handling standard
-/// repositories, linked worktrees/submodules with `.git` files, and bare
-/// repositories) without spawning a subprocess.
-pub(crate) fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
-	let dot_git = root.join(".git");
-	if dot_git.is_dir() {
-		return Some(dot_git);
-	}
-	if dot_git.is_file() {
-		let text = fs::read_to_string(&dot_git).ok()?;
-		let target = text.trim_end().strip_prefix("gitdir: ")?;
-		let dir = root.join(target);
-		return Some(dir.canonicalize().unwrap_or(dir));
-	}
-	if root.join("HEAD").is_file() && root.join("objects").is_dir() {
-		return Some(root.to_path_buf());
-	}
-	None
-}
-
 /// One file's commit history, newest first, with how the file changed in each
 /// commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -398,6 +378,9 @@ pub struct FileHistory {
 	pub commits:  Vec<Commit>,
 	/// Per-commit file change kind (parallel to `commits`).
 	pub changes:  Vec<Option<Change>>,
+	/// Per-commit `(path, old_path)` (parallel to `commits`), where `old_path`
+	/// is `Some` for renames and copies.
+	pub paths:    Vec<(String, Option<String>)>,
 	/// Older commits remain beyond `limit`.
 	pub has_more: bool,
 }
@@ -426,29 +409,31 @@ pub fn file_history_detail(repo: &Repo, path: &str, limit: usize) -> Result<File
 		"--",
 		path,
 	])?;
-	let (mut commits, mut changes) = parse_file_history(&out);
-	let has_more = commits.len() > limit;
-	commits.truncate(limit);
-	changes.truncate(limit);
+	let mut history = parse_file_history(&out);
+	history.has_more = history.commits.len() > limit;
+	history.commits.truncate(limit);
+	history.changes.truncate(limit);
+	history.paths.truncate(limit);
 	let has_remotes = !repo
 		.git(&["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"])?
 		.trim()
 		.is_empty();
-	let walk = has_remotes && !commits.is_empty();
+	let walk = has_remotes && !history.commits.is_empty();
 	let checkouts = if walk {
 		ovnfs::Remotes::read(repo, &Dirs::read(repo)?.common)
 	} else {
 		ovnfs::Remotes::default()
 	};
 	let unpushed = unpushed(repo, &["HEAD"], &checkouts, walk)?;
-	mark_local(&mut commits, unpushed.as_ref());
-	Ok(FileHistory { commits, changes, has_more })
+	mark_local(&mut history.commits, unpushed.as_ref());
+	Ok(history)
 }
 
 /// Parses [`FILE_HISTORY_FORMAT`] with `--name-status -z`.
-fn parse_file_history(out: &str) -> (Vec<Commit>, Vec<Option<Change>>) {
+fn parse_file_history(out: &str) -> FileHistory {
 	let mut commits = Vec::new();
 	let mut changes = Vec::new();
+	let mut paths = Vec::new();
 	for record in out.split('\x1e') {
 		if record.is_empty() {
 			continue;
@@ -461,10 +446,32 @@ fn parse_file_history(out: &str) -> (Vec<Commit>, Vec<Option<Change>>) {
 		if id.is_empty() {
 			continue;
 		}
-		let change = fields
+		let status = fields
 			.get(LOG_FIELDS)
-			.and_then(|s| s.trim_start_matches(['\n', '\r']).bytes().next())
-			.and_then(status_change);
+			.and_then(|s| s.trim_start_matches(['\n', '\r']).bytes().next());
+		let change = status.and_then(status_change);
+		let path_entry = match status {
+			Some(b'R' | b'C') => match fields.get(LOG_FIELDS + 2).copied() {
+				Some(new_path) if !new_path.is_empty() => {
+					let old_path = fields
+						.get(LOG_FIELDS + 1)
+						.copied()
+						.filter(|s| !s.is_empty())
+						.map(str::to_owned);
+					(new_path.to_owned(), old_path)
+				},
+				_ => (String::new(), None),
+			},
+			Some(_) => (
+				fields
+					.get(LOG_FIELDS + 1)
+					.copied()
+					.unwrap_or_default()
+					.to_owned(),
+				None,
+			),
+			None => (String::new(), None),
+		};
 		commits.push(Commit {
 			id:      id.to_owned(),
 			parents: fields[1].split_whitespace().map(str::to_owned).collect(),
@@ -482,8 +489,9 @@ fn parse_file_history(out: &str) -> (Vec<Commit>, Vec<Option<Change>>) {
 			local:   false,
 		});
 		changes.push(change);
+		paths.push(path_entry);
 	}
-	(commits, changes)
+	FileHistory { commits, changes, paths, has_more: false }
 }
 
 /// The newest `limit` commits of `HEAD` touching `path`, following renames;
@@ -2461,12 +2469,18 @@ mod tests {
 			Some(Change::Renamed),
 			Some(Change::Added),
 		]);
+		assert_eq!(history.paths, [
+			(String::from("new.txt"), None),
+			(String::from("new.txt"), Some(String::from("old.txt"))),
+			(String::from("old.txt"), None),
+		]);
 		assert!(!history.has_more);
 		assert!(history.commits.iter().all(|c| c.refs.is_empty() && c.local));
 
 		let paged = file_history_detail(&t.repo, "new.txt", 1).unwrap();
 		assert_eq!(paged.commits.len(), 1);
 		assert_eq!(paged.changes, [Some(Change::Modified)]);
+		assert_eq!(paged.paths, [(String::from("new.txt"), None)]);
 		assert!(paged.has_more);
 		assert_eq!(file_history(&t.repo, "new.txt", 1).unwrap().len(), 1);
 		assert!(

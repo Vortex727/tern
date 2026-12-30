@@ -88,7 +88,7 @@ impl BlameManager {
 
 /// Converts an interned [`stencil_git::blame::BlameFile`] into
 /// `stencil_code::BlameEntry` rows sharing `Rc<str>` handles per commit.
-fn to_code_entries(blame: &stencil_git::blame::BlameFile) -> Vec<BlameEntry> {
+pub(in crate::view) fn to_code_entries(blame: &stencil_git::blame::BlameFile) -> Vec<BlameEntry> {
 	let mut local: Option<(Rc<str>, Rc<str>, Rc<str>)> = None;
 	let interned: Vec<BlameEntry> = blame
 		.commits

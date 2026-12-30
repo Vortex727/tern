@@ -322,6 +322,8 @@ pub struct Open {
 	pub history:         Option<Rc<Vec<Commit>>>,
 	/// Per-commit change kind for [`Self::history`], parallel to it.
 	pub history_changes: Rc<Vec<Option<Change>>>,
+	/// Per-commit `(path, old_path)` for [`Self::history`], parallel to it.
+	pub history_paths:   Rc<Vec<(String, Option<String>)>>,
 	/// Older commits remain beyond [`Self::history`].
 	pub history_more:    bool,
 	/// The history commit shown (History mode).
@@ -345,6 +347,11 @@ pub struct Open {
 	/// The trees Diff and File modes compare (History picks replace
 	/// `request.scope` with the picked commit).
 	pub home:            Scope,
+	/// The path Diff and File modes show (History picks across renames replace
+	/// `request.path` with the commit's historical path).
+	pub home_path:       String,
+	/// The rename source path for Diff and File modes.
+	pub home_old_path:   Option<String>,
 	/// Land on the last hunk once the diff loads (stepping back from the
 	/// next file's first hunk).
 	pub land_last:       bool,
@@ -374,10 +381,27 @@ impl Open {
 			.map(|(_, blame)| blame)
 	}
 
+	/// Historical `(path, old_path)` for `id` in [`Self::history_paths`],
+	/// falling back to `(home_path, None)` when unavailable or empty.
+	fn history_path_for(&self, id: &str) -> (String, Option<String>) {
+		self
+			.history
+			.as_deref()
+			.and_then(|commits| commits.iter().position(|c| c.id == id))
+			.and_then(|idx| self.history_paths.get(idx))
+			.filter(|(path, _)| !path.is_empty())
+			.map_or_else(
+				|| (self.home_path.clone(), None),
+				|(path, old_path)| (path.clone(), old_path.clone()),
+			)
+	}
+
 	/// A fresh surface for `request`.
 	fn new(request: DiffRequest, mode: OpenMode) -> Self {
 		Self {
 			home: request.scope.clone(),
+			home_path: request.path.clone(),
+			home_old_path: request.old_path.clone(),
 			request,
 			mode,
 			doc: None,
@@ -386,6 +410,7 @@ impl Open {
 			sides: None,
 			history: None,
 			history_changes: Rc::default(),
+			history_paths: Rc::default(),
 			history_more: false,
 			picked: None,
 			blame: None,
@@ -941,7 +966,8 @@ impl RepoSession {
 					&& let Some(open) = &mut self.open
 					&& matches!(open.blame_rev(), Rev::Worktree | Rev::Index)
 				{
-					open.blame = None;
+					// Keep stale blame painted until the fresh read arrives so
+					// the gutter does not collapse and re-expand.
 					open.blame_requested = None;
 					self.tickets.blame = 0;
 				}
@@ -1034,15 +1060,16 @@ impl RepoSession {
 					.filter(|o| ticket == self.tickets.whole && o.request.path == file.path)?;
 				open.whole = Some(Ok(Rc::from(file)));
 			},
-			Event::FileHistory { path, commits, changes, has_more } => {
+			Event::FileHistory { path, commits, changes, paths, has_more } => {
 				let open = self
 					.open
 					.as_mut()
-					.filter(|o| ticket == self.tickets.history && o.request.path == path)?;
+					.filter(|o| ticket == self.tickets.history && o.home_path == path)?;
 				let newest = commits.first().map(|c| c.id.clone());
 				let pick = open.mode == OpenMode::History && open.picked.is_none();
 				open.history = Some(Rc::new(commits));
 				open.history_changes = Rc::new(changes);
+				open.history_paths = Rc::new(paths);
 				open.history_more = has_more;
 				// History mode shows the newest change until another is picked.
 				if pick && let Some(id) = newest {
@@ -1054,6 +1081,7 @@ impl RepoSession {
 					ticket == self.tickets.blame && o.request.path == path && rev == o.blame_rev()
 				})?;
 				open.blame = Some((rev, Arc::from(*blame)));
+				self.tickets.blame = 0;
 			},
 			Event::Patch { scope, text, agents } => {
 				if ticket != self.tickets.patch {
@@ -1139,6 +1167,7 @@ impl RepoSession {
 		if what == "blame" {
 			if let Some(open) = self.open.as_mut().filter(|_| ticket == t.blame) {
 				open.blame = None;
+				self.tickets.blame = 0;
 			}
 			tracing::debug!(error, "git blame unavailable");
 			return;
@@ -1752,6 +1781,8 @@ impl RepoSession {
 			sel:  self.sel.clone(),
 			open: self.open.as_ref().map(|o| {
 				let mut request = o.request.clone();
+				request.path = o.home_path.clone();
+				request.old_path = o.home_old_path.clone();
 				request.scope = o.home.clone();
 				request.whitespace = Whitespace::Exact;
 				(request, o.mode)
@@ -2050,7 +2081,7 @@ impl RepoSession {
 		let files = self.file_list();
 		let at = files
 			.iter()
-			.position(|f| f.path == open.request.path && f.scope == open.home);
+			.position(|f| f.path == open.home_path && f.scope == open.home);
 		let Some(next) = adjacent(at, files.len(), delta) else {
 			return false;
 		};
@@ -2104,16 +2135,21 @@ impl RepoSession {
 		let same = self
 			.open
 			.as_ref()
-			.is_some_and(|o| o.request.path == request.path);
+			.is_some_and(|o| o.home_path == request.path);
 		let mut open = match self.open.take() {
-			Some(mut open) if keep && same => {
+			Some(mut open) if keep => {
 				let prev_rev = open.blame_rev();
+				let prev_path = open.request.path.clone();
 				open.request = request;
 				open.mode = mode;
-				if open.blame_rev() != prev_rev
-					|| matches!(open.blame_rev(), Rev::Worktree | Rev::Index)
-				{
+				let new_rev = open.blame_rev();
+				if new_rev != prev_rev || open.request.path != prev_path {
 					open.blame = None;
+					open.blame_requested = None;
+					self.tickets.blame = 0;
+				} else if matches!(new_rev, Rev::Worktree | Rev::Index) {
+					// Keep the previous blame painted while the fresh read runs
+					// so the gutter does not flicker on working-tree reloads.
 					open.blame_requested = None;
 					self.tickets.blame = 0;
 				}
@@ -2121,12 +2157,15 @@ impl RepoSession {
 			},
 			Some(old) if same => {
 				let prev_rev = old.blame_rev();
+				let prev_path = old.request.path.clone();
 				let mut open = Open::new(request, mode);
 				open.history = old.history;
 				open.history_changes = old.history_changes;
+				open.history_paths = old.history_paths;
 				open.history_more = old.history_more;
 				open.search = old.search;
 				if open.blame_rev() == prev_rev
+					&& open.request.path == prev_path
 					&& !matches!(open.blame_rev(), Rev::Worktree | Rev::Index)
 				{
 					open.blame = old.blame;
@@ -2152,7 +2191,7 @@ impl RepoSession {
 				if open.history.is_none() {
 					self.tickets.history = self
 						.worker
-						.submit(Job::FileHistory { path: open.request.path.clone() });
+						.submit(Job::FileHistory { path: open.home_path.clone() });
 				}
 				if open.picked.is_some() {
 					self.tickets.diff = self.worker.submit(Job::Diff(open.request.clone()));
@@ -2198,6 +2237,13 @@ impl RepoSession {
 		let mut request = open.request.clone();
 		if mode != OpenMode::History {
 			request.scope = open.home.clone();
+			request.path.clone_from(&open.home_path);
+			request.old_path.clone_from(&open.home_old_path);
+		} else if let Some(id) = &open.picked {
+			request.scope = Scope::Commit(id.clone());
+			let (path, old_path) = open.history_path_for(id);
+			request.path = path;
+			request.old_path = old_path;
 		}
 		self.load_open(request, mode, true);
 		self.touch();
@@ -2238,8 +2284,11 @@ impl RepoSession {
 		let Some(open) = &mut self.open else {
 			return;
 		};
+		let (path, old_path) = open.history_path_for(id);
 		open.picked = Some(id.to_owned());
 		open.request.scope = Scope::Commit(id.to_owned());
+		open.request.path = path;
+		open.request.old_path = old_path;
 		open.doc = None;
 		open.sides = None;
 		open.blame = None;
@@ -2295,6 +2344,12 @@ impl RepoSession {
 		self.tickets.blame = self
 			.worker
 			.submit(Job::Blame { path: open.request.path.clone(), rev });
+	}
+
+	/// Whether a blame request for the open file is currently in flight.
+	#[must_use]
+	pub const fn blame_in_flight(&self) -> bool {
+		self.tickets.blame != 0
 	}
 
 	/// Moves to the next (`1`) or previous (`-1`) hunk, wrapping.
@@ -4072,6 +4127,7 @@ mod tests {
 			path:     String::from("a.rs"),
 			commits:  vec![mk("c1"), mk("c2"), mk("c3")],
 			changes:  vec![Some(Change::Modified), Some(Change::Renamed), Some(Change::Added)],
+			paths:    Vec::new(),
 			has_more: false,
 		});
 		assert_eq!(s.open.as_ref().and_then(|o| o.picked.as_deref()), Some("c1"));
@@ -4127,11 +4183,7 @@ mod tests {
 		script.answer(
 			&mut s,
 			1,
-			Event::Snapshot(Box::new(Snapshot {
-				head: h1.clone(),
-				working: working.clone(),
-				..Snapshot::default()
-			})),
+			Event::Snapshot(Box::new(Snapshot { head: h1.clone(), working, ..Snapshot::default() })),
 		);
 
 		let sample_blame = || {
@@ -4153,8 +4205,10 @@ mod tests {
 			})
 		};
 
-		// Worktree blame is cleared when HEAD moves in a non-provisional
-		// snapshot.
+		// Worktree blame stays painted (stale) when the working tree reloads
+		// (`keep == true`) or HEAD moves in a non-provisional snapshot, while
+		// `blame_requested` and `tickets.blame` clear so `load_blame()`
+		// re-requests.
 		s.open_file(
 			DiffRequest {
 				path:       String::from("a.rs"),
@@ -4171,38 +4225,78 @@ mod tests {
 			rev:   Rev::Worktree,
 			blame: sample_blame(),
 		});
-		assert!(s.open.as_ref().unwrap().blame.is_some());
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_some());
 
-		// A provisional snapshot must not clear blame.
+		// Working-tree status change triggers `load_open(..., keep = true)`:
+		// keep stale blame painted, clear `blame_requested` and ticket.
+		let working_edited = Working {
+			files: vec![WorkingFile {
+				staged: Some(Change::Modified),
+				staged_stamp: 7,
+				..edited("a.rs", 11)
+			}],
+		};
+		script
+			.answer(&mut s, 2, Event::Status { working: working_edited.clone(), operation: None });
+		let open = s.open.as_ref().unwrap();
+		assert!(open.blame_for_rev().is_some());
+		assert!(open.blame_requested.is_none());
+		assert_eq!(s.tickets.blame, 0);
+		s.load_blame();
+		let t_wt_reload = s.tickets.blame;
+		assert_ne!(t_wt_reload, 0);
+		assert_ne!(t_wt_reload, t_wt);
+		script.answer(&mut s, t_wt_reload, Event::Blame {
+			path:  String::from("a.rs"),
+			rev:   Rev::Worktree,
+			blame: sample_blame(),
+		});
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_some());
+
+		// A provisional snapshot must not invalidate blame_requested.
 		script.answer(
 			&mut s,
 			1,
 			Event::Snapshot(Box::new(Snapshot {
 				head: h2.clone(),
-				working: working.clone(),
+				working: working_edited.clone(),
 				provisional: true,
 				..Snapshot::default()
 			})),
 		);
-		assert!(s.open.as_ref().unwrap().blame.is_some());
+		let open = s.open.as_ref().unwrap();
+		assert!(open.blame_for_rev().is_some());
+		assert_eq!(open.blame_requested, Some(Rev::Worktree));
 
-		// Non-provisional snapshot with new HEAD clears worktree blame and
-		// ticket.
+		// Non-provisional snapshot with new HEAD keeps stale worktree blame
+		// painted while clearing `blame_requested` and ticket so `load_blame()`
+		// re-requests.
 		script.answer(
 			&mut s,
-			2,
+			3,
 			Event::Snapshot(Box::new(Snapshot {
 				head: h2.clone(),
-				working: working.clone(),
+				working: working_edited.clone(),
 				..Snapshot::default()
 			})),
 		);
 		let open = s.open.as_ref().unwrap();
-		assert!(open.blame.is_none());
+		assert!(open.blame_for_rev().is_some());
 		assert!(open.blame_requested.is_none());
 		assert_eq!(s.tickets.blame, 0);
+		// Re-requesting blame and receiving `Event::Failed` drops the stale
+		// gutter.
+		s.load_blame();
+		let t_wt_fail = s.tickets.blame;
+		assert_ne!(t_wt_fail, 0);
+		script.answer(&mut s, t_wt_fail, Event::Failed {
+			what:  "blame".into(),
+			error: String::from("gone"),
+		});
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_none());
 
-		// Index blame is also cleared when HEAD moves.
+		// Index blame also stays painted when HEAD moves, clearing only
+		// `blame_requested` and ticket.
 		s.open_file(
 			DiffRequest {
 				path:       String::from("a.rs"),
@@ -4219,22 +4313,25 @@ mod tests {
 			rev:   Rev::Index,
 			blame: sample_blame(),
 		});
-		assert!(s.open.as_ref().unwrap().blame.is_some());
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_some());
 		script.answer(
 			&mut s,
-			3,
+			4,
 			Event::Snapshot(Box::new(Snapshot {
 				head: h1,
-				working: working.clone(),
+				working: working_edited.clone(),
 				..Snapshot::default()
 			})),
 		);
 		let open = s.open.as_ref().unwrap();
-		assert!(open.blame.is_none());
+		assert!(open.blame_for_rev().is_some());
 		assert!(open.blame_requested.is_none());
 		assert_eq!(s.tickets.blame, 0);
+		s.load_blame();
+		assert_ne!(s.tickets.blame, 0);
 
-		// Immutable commit blame is preserved when HEAD moves.
+		// Immutable commit blame is preserved (including `blame_requested`)
+		// when HEAD moves.
 		let cid = "c".repeat(40);
 		s.open_file(
 			DiffRequest {
@@ -4249,16 +4346,23 @@ mod tests {
 		let t_commit = s.tickets.blame;
 		script.answer(&mut s, t_commit, Event::Blame {
 			path:  String::from("a.rs"),
-			rev:   Rev::Commit(cid),
+			rev:   Rev::Commit(cid.clone()),
 			blame: sample_blame(),
 		});
-		assert!(s.open.as_ref().unwrap().blame.is_some());
+		assert!(s.open.as_ref().unwrap().blame_for_rev().is_some());
 		script.answer(
 			&mut s,
-			4,
-			Event::Snapshot(Box::new(Snapshot { head: h2, working, ..Snapshot::default() })),
+			5,
+			Event::Snapshot(Box::new(Snapshot {
+				head: h2,
+				working: working_edited,
+				..Snapshot::default()
+			})),
 		);
-		assert!(s.open.as_ref().unwrap().blame.is_some());
+		let open = s.open.as_ref().unwrap();
+		assert!(open.blame_for_rev().is_some());
+		assert_eq!(open.blame_requested, Some(Rev::Commit(cid)));
+		assert_eq!(s.tickets.blame, t_commit);
 	}
 
 	#[test]
@@ -4367,6 +4471,7 @@ mod tests {
 			path:     String::from("a.rs"),
 			commits:  vec![mk("c1"), mk("c2")],
 			changes:  vec![Some(Change::Modified), Some(Change::Added)],
+			paths:    Vec::new(),
 			has_more: false,
 		});
 		s.load_blame();
@@ -4400,5 +4505,119 @@ mod tests {
 		s.open.as_mut().unwrap().blame =
 			Some((Rev::Commit(String::from("c2")), Arc::new(crate::blame::BlameFile::default())));
 		assert!(s.open.as_ref().unwrap().blame_for_rev().is_none());
+	}
+
+	#[test]
+	fn history_follows_renames_for_diff_blame_and_mode_restore() {
+		let repo = TempRepo::new("history-rename-blame", 0);
+		let base = "line one\nline two\nline three\nline four\n";
+		repo.write("old.txt", base);
+		repo.git(&["add", "old.txt"]);
+		repo.git(&["commit", "-q", "-m", "c1 create old"]);
+		let c1 = repo.git(&["rev-parse", "HEAD"]);
+
+		let v2 = format!("{base}line five\n");
+		repo.write("old.txt", &v2);
+		repo.git(&["add", "old.txt"]);
+		repo.git(&["commit", "-q", "-m", "c2 edit old"]);
+		let c2 = repo.git(&["rev-parse", "HEAD"]);
+
+		repo.git(&["mv", "old.txt", "new.txt"]);
+		repo.git(&["commit", "-q", "-m", "c3 rename old to new"]);
+		let c3 = repo.git(&["rev-parse", "HEAD"]);
+
+		let v4 = format!("{v2}line six\n");
+		repo.write("new.txt", &v4);
+		repo.git(&["add", "new.txt"]);
+		repo.git(&["commit", "-q", "-m", "c4 edit new"]);
+		let c4 = repo.git(&["rev-parse", "HEAD"]);
+
+		let git_repo = crate::Repo::open(repo.path(), GitConfig::default()).unwrap();
+
+		// 1. file_history_detail returns exact per-commit (path, old_path).
+		let hist = crate::read::file_history_detail(&git_repo, "new.txt", 10).unwrap();
+		let ids: Vec<&str> = hist.commits.iter().map(|c| c.id.as_str()).collect();
+		assert_eq!(ids, [c4.as_str(), c3.as_str(), c2.as_str(), c1.as_str()]);
+		assert_eq!(hist.paths, [
+			(String::from("new.txt"), None),
+			(String::from("new.txt"), Some(String::from("old.txt"))),
+			(String::from("old.txt"), None),
+			(String::from("old.txt"), None),
+		]);
+
+		// 2. diff for c2 using ("old.txt", None) returns non-empty diff rows.
+		let diff_c2 = crate::diff::diff(&git_repo, &DiffRequest {
+			path:       String::from("old.txt"),
+			old_path:   None,
+			scope:      Scope::Commit(c2.clone()),
+			whitespace: Default::default(),
+		})
+		.unwrap();
+		assert!(!diff_c2.rows.is_empty());
+		assert_eq!(diff_c2.adds, 1);
+
+		// 3. diff for c3 using ("new.txt", Some("old.txt")) recognizes the pure
+		//    rename (not a full add).
+		let diff_c3 = crate::diff::diff(&git_repo, &DiffRequest {
+			path:       String::from("new.txt"),
+			old_path:   Some(String::from("old.txt")),
+			scope:      Scope::Commit(c3.clone()),
+			whitespace: Default::default(),
+		})
+		.unwrap();
+		assert_eq!(diff_c3.adds, 0);
+		assert_eq!(diff_c3.dels, 0);
+
+		// 4. blame_at("old.txt", &Rev::Commit(c2)) succeeds with non-empty lines.
+		let blame_c2 = git_repo
+			.blame_at("old.txt", &Rev::Commit(c2.clone()))
+			.unwrap();
+		assert_eq!(blame_c2.lines.len(), 5);
+
+		// 5. RepoSession::pick_history updates open.request.path/old_path for c3
+		//    and c2, blame loads for c2, and set_mode(OpenMode::Diff) restores
+		//    home_path.
+		repo.write("new.txt", &format!("{v4}unstaged\n"));
+		let (mut s, mut notes) = open(&repo);
+		s.open_file(
+			DiffRequest {
+				path:       String::from("new.txt"),
+				old_path:   None,
+				scope:      Scope::Unstaged,
+				whitespace: Default::default(),
+			},
+			OpenMode::History,
+		);
+		settle(&mut s, &mut notes, |s| {
+			s.open
+				.as_ref()
+				.is_some_and(|o| o.history.is_some() && o.picked.as_deref() == Some(c4.as_str()))
+		});
+		let open_state = s.open.as_ref().unwrap();
+		assert_eq!(open_state.request.path, "new.txt");
+		assert_eq!(open_state.request.old_path, None);
+
+		s.pick_history(&c3);
+		let open_state = s.open.as_ref().unwrap();
+		assert_eq!(open_state.request.path, "new.txt");
+		assert_eq!(open_state.request.old_path.as_deref(), Some("old.txt"));
+
+		s.pick_history(&c2);
+		let open_state = s.open.as_ref().unwrap();
+		assert_eq!(open_state.request.path, "old.txt");
+		assert_eq!(open_state.request.old_path, None);
+		s.load_blame();
+		settle(&mut s, &mut notes, |s| {
+			s.open.as_ref().is_some_and(|o| {
+				o.doc.as_ref().is_some_and(|d| !d.rows.is_empty())
+					&& o.blame_for_rev().is_some_and(|b| b.lines.len() == 5)
+			})
+		});
+
+		s.set_mode(OpenMode::Diff);
+		let open_state = s.open.as_ref().unwrap();
+		assert_eq!(open_state.request.path, "new.txt");
+		assert_eq!(open_state.request.old_path, None);
+		assert_eq!(open_state.request.scope, Scope::Unstaged);
 	}
 }

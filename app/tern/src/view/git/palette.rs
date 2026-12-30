@@ -1335,7 +1335,10 @@ fn repo_context<'a>(app: &Tern, origin: &Origin, repo: &'a RepoSession) -> RepoC
 			&& doc.and_then(|d| d.assets.as_deref()).is_none()
 			&& !md_on
 			&& !doc.is_some_and(|d| d.binary)
-			&& !o.file.as_ref().is_some_and(|f| f.binary);
+			&& !o.file.as_ref().is_some_and(|f| f.binary)
+			&& origin
+				.block
+				.is_none_or(|id| super::diff::body::blame_fits(app, id, o));
 		OpenCtx {
 			mode: o.mode,
 			wip: match o.request.scope {

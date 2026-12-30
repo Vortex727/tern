@@ -180,6 +180,10 @@ pub enum Event {
 		/// Per-commit file change kind (parallel to `commits`).
 		#[serde(default)]
 		changes:  Vec<Option<Change>>,
+		/// Per-commit `(path, old_path)` (parallel to `commits`), where
+		/// `old_path` is `Some` for renames and copies.
+		#[serde(default)]
+		paths:    Vec<(String, Option<String>)>,
 		/// Older commits remain beyond the loaded window.
 		#[serde(default)]
 		has_more: bool,

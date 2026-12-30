@@ -32,7 +32,7 @@
 //! The surface and its controls stay mounted across changes. The rows bind
 //! only the document's demand, using the file blocks' text size.
 
-mod body;
+pub(in crate::view::git) mod body;
 mod comments;
 mod head;
 mod history;
@@ -459,6 +459,12 @@ pub fn poll(app: &mut Tern, id: u64) {
 /// (or gets none); `None` while no row shows.
 pub fn lit(app: &Tern, id: u64) -> Option<bool> {
 	body::lit(app, id)
+}
+
+/// Whether block `id`'s surface has room for inline git blame in `open`'s
+/// current view mode.
+pub fn blame_fits(app: &Tern, id: u64, open: &Open) -> bool {
+	body::blame_fits(app, id, open)
 }
 
 /// Re-fills block `id`'s rows when the scroller changed size (window

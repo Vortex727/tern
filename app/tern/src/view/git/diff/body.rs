@@ -158,6 +158,9 @@ pub struct Body {
 	rows:        Rows,
 	/// Measured width when wrapping code or comment text.
 	width:       Option<u32>,
+	/// Whether the scroller met [`SPLIT_BLAME_MIN_WIDTH`] on the last sync or
+	/// refit, so width crossings update the header's blame chip.
+	split_wide:  Option<bool>,
 	/// Independent revisions let plugin updates anchor the view without changing
 	/// the behavior of Tern's own comments.
 	annotations: AnnotationRevisions,
@@ -588,6 +591,15 @@ fn split_wide(app: &Tern, id: u64) -> bool {
 	})
 }
 
+/// Whether block `id`'s surface has room for inline git blame in `open`'s
+/// current view mode.
+///
+/// Whole-file mode uses the code editor's own blame gutter, and unified diffs
+/// always fit; split diffs require at least [`SPLIT_BLAME_MIN_WIDTH`] px.
+pub(in crate::view::git) fn blame_fits(app: &Tern, id: u64, open: &Open) -> bool {
+	open.mode == OpenMode::File || !diff::splits(app) || split_wide(app, id)
+}
+
 /// Rebuilds block `id`'s rows when their content changed, then applies a
 /// pending seek and fills the viewport.
 pub fn sync(app: &mut Tern, id: u64) {
@@ -598,7 +610,11 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let is_diff = matches!(show, Show::Diff(_));
 	let split_rows = is_diff && diff::splits(app);
 	let want_blame = !phone && app.session.settings.git.diff_blame;
-	let wide_for_blame = !split_rows || split_wide(app, id);
+	let measured_wide = split_wide(app, id);
+	if let Some(diff) = surface_mut(app, id) {
+		diff.body.split_wide = Some(measured_wide);
+	}
+	let wide_for_blame = !split_rows || measured_wide;
 	if want_blame && matches!(show, Show::Diff(_) | Show::File(_)) && wide_for_blame {
 		git::with_repo(app, id, |repo, _| repo.load_blame());
 	}
@@ -1683,7 +1699,9 @@ pub(super) fn top_hunk<'a>(ui: &Document, diff: &'a super::Diff) -> Option<(u64,
 	Some((b.rows.revision, doc.hunks.get(hunk)?))
 }
 
-/// Re-wraps block `id`'s rows when the scroller's width changed.
+/// Re-wraps block `id`'s rows when the scroller's width changed, and updates
+/// the split blame gutter and header chip when crossing
+/// [`SPLIT_BLAME_MIN_WIDTH`].
 pub fn refit(app: &mut Tern, id: u64) {
 	let Some(diff) = surface(app, id) else {
 		return;
@@ -1697,11 +1715,19 @@ pub fn refit(app: &mut Tern, id: u64) {
 	let has_blame = open.is_some_and(|o| o.blame_for_rev().is_some());
 	let blame_unrequested = open.is_some_and(|o| o.blame_requested.as_ref() != Some(&o.blame_rev()));
 	let wide = client.w >= SPLIT_BLAME_MIN_WIDTH;
+	let wide_changed = client.w > 0.0 && diff.body.split_wide != Some(wide);
 	let split_blame_changed = want_split_blame
 		&& client.w > 0.0
 		&& ((wide && has_blame) != diff.body.rows.blame || (wide && blame_unrequested));
-	if split_blame_changed || diff.body.width.is_some_and(|w| w != wrap_width(client)) {
+	let wrap_changed = diff.body.width.is_some_and(|w| w != wrap_width(client));
+	if wide_changed && let Some(diff) = surface_mut(app, id) {
+		diff.body.split_wide = Some(wide);
+	}
+	if split_blame_changed || wrap_changed {
 		sync(app, id);
+	}
+	if wide_changed {
+		super::head::sync(app, id);
 	}
 }
 

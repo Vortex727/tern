@@ -24,7 +24,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use serde_json::{Value, json};
 use stencil_code::{
-	BlameEntry, CodeAction, Document, FileMeta, Kind, MenuContext, Mode,
+	CodeAction, Document, FileMeta, Kind, MenuContext, Mode,
 	git::{self as code_git, Bases},
 };
 use stencil_editor::{
@@ -315,44 +315,7 @@ fn sync_blame(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 			{
 				return;
 			}
-			let mut local: Option<(Rc<str>, Rc<str>, Rc<str>)> = None;
-			let interned: Vec<BlameEntry> = blame
-				.commits
-				.iter()
-				.map(|c| {
-					if c.uncommitted {
-						let (empty, author, summary) = local.get_or_insert_with(|| {
-							(
-								Rc::from(""),
-								Rc::from(tr!("git.diff.you").as_ref()),
-								Rc::from(tr!("git.diff.uncommitted").as_ref()),
-							)
-						});
-						BlameEntry {
-							sha:         Rc::clone(empty),
-							author:      Rc::clone(author),
-							author_mail: Rc::clone(empty),
-							author_time: c.author_time,
-							summary:     Rc::clone(summary),
-							uncommitted: true,
-						}
-					} else {
-						BlameEntry {
-							sha:         Rc::from(c.sha.as_str()),
-							author:      Rc::from(c.author.as_str()),
-							author_mail: Rc::from(c.author_mail.as_str()),
-							author_time: c.author_time,
-							summary:     Rc::from(c.summary.as_str()),
-							uncommitted: false,
-						}
-					}
-				})
-				.collect();
-			let entries: Vec<BlameEntry> = blame
-				.lines
-				.iter()
-				.filter_map(|line| interned.get(line.commit_idx as usize).cloned())
-				.collect();
+			let entries = crate::view::file::blame::to_code_entries(&blame);
 			editor.blame = Some(blame);
 			view.with_view(ui, |ui, v| v.set_blame(ui, entries));
 		},
