@@ -29,10 +29,36 @@ pub struct Profile {
 	pub identity: Identity,
 }
 
+/// Default visible commit graph columns (`Author` and `Changes` default to
+/// hidden).
+pub fn default_visible_columns() -> Vec<GraphColumn> {
+	vec![
+		GraphColumn::Ref,
+		GraphColumn::Graph,
+		GraphColumn::Message,
+		GraphColumn::Datetime,
+		GraphColumn::Sha,
+	]
+}
+
+/// Deduplicates `raw` preserving order and guarantees at least one visible
+/// column (falling back to `[GraphColumn::Message]`).
+fn normalize_visible_columns(raw: Vec<GraphColumn>) -> Vec<GraphColumn> {
+	let mut out = Vec::with_capacity(raw.len());
+	for col in raw {
+		if !out.contains(&col) {
+			out.push(col);
+		}
+	}
+	if out.is_empty() {
+		out.push(GraphColumn::Message);
+	}
+	out
+}
+
 /// Every persisted git preference and piece of restored git view state.
 #[settings]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GitSettings {
 	// Fetching and history.
 	/// Background fetch interval in minutes (0 disables auto-fetch).
@@ -91,14 +117,6 @@ pub struct GitSettings {
 	/// Custom git executable.
 	pub git_executable:     String = String::from("git"),
 
-	// Graph columns.
-	/// Graph author column (name and avatar).
-	pub show_commit_author: bool,
-	/// Graph date column.
-	pub show_commit_date:   bool = true,
-	/// Graph SHA column.
-	pub show_commit_sha:    bool = true,
-
 	// Repository defaults.
 	/// Blob text encoding for diffs and the file view.
 	pub encoding: Encoding = Encoding::Utf8,
@@ -109,10 +127,8 @@ pub struct GitSettings {
 	pub sidebar_folded:        Vec<String>,
 	/// Left-to-right order of the seven graph columns.
 	pub graph_columns_order:   Vec<GraphColumn> = DEFAULT_COLUMN_ORDER.to_vec(),
-	/// Explicitly visible graph columns; `None` derives visibility from the
-	/// legacy `show_commit_*` toggles plus `Ref`, `Graph` and `Message`
-	/// (`Changes` defaults to hidden).
-	pub graph_columns_visible: Option<Vec<GraphColumn>>,
+	/// Visible commit graph columns (`Author` and `Changes` default to hidden).
+	pub graph_columns_visible: Vec<GraphColumn> = default_visible_columns(),
 	/// Graph branch/tag column width, px.
 	pub ref_column_width:      f32 = 180.0,
 	/// Graph lanes column width, px; `None` sizes it to the lane count.
@@ -221,16 +237,10 @@ impl GitSettings {
 
 	/// Whether `col` is currently visible in the commit graph.
 	pub fn column_visible(&self, col: GraphColumn) -> bool {
-		if let Some(visible) = &self.graph_columns_visible {
-			return visible.contains(&col);
+		if self.graph_columns_visible.is_empty() {
+			return col == GraphColumn::Message;
 		}
-		match col {
-			GraphColumn::Ref | GraphColumn::Graph | GraphColumn::Message => true,
-			GraphColumn::Changes => false,
-			GraphColumn::Author => self.show_commit_author,
-			GraphColumn::Datetime => self.show_commit_date,
-			GraphColumn::Sha => self.show_commit_sha,
-		}
+		self.graph_columns_visible.contains(&col)
 	}
 
 	/// Visible graph columns in configured display order (always non-empty;
@@ -248,8 +258,7 @@ impl GitSettings {
 		}
 	}
 
-	/// Shows or hides `col` (refuses to hide the last remaining visible column)
-	/// and keeps the legacy `show_commit_*` flags synchronized.
+	/// Shows or hides `col` (refuses to hide the last remaining visible column).
 	pub fn set_column_visible(&mut self, col: GraphColumn, show: bool) {
 		let mut visible = self.visible_columns();
 		if show {
@@ -259,15 +268,7 @@ impl GitSettings {
 		} else if visible.len() > 1 {
 			visible.retain(|&c| c != col);
 		}
-		self.graph_columns_visible = Some(visible);
-		match col {
-			GraphColumn::Author => self.show_commit_author = self.column_visible(GraphColumn::Author),
-			GraphColumn::Datetime => {
-				self.show_commit_date = self.column_visible(GraphColumn::Datetime);
-			},
-			GraphColumn::Sha => self.show_commit_sha = self.column_visible(GraphColumn::Sha),
-			_ => {},
-		}
+		self.graph_columns_visible = visible;
 	}
 
 	/// Persisted width of `col` (`None` when `Graph` or `Message` auto-fits).
@@ -318,6 +319,180 @@ impl GitSettings {
 	pub fn reset_column_order_and_widths(&mut self) {
 		self.reset_column_order();
 		self.reset_column_widths();
+	}
+}
+
+/// Wire form of [`GitSettings`] used during deserialization so legacy
+/// `show_commit_{author,date,sha}` settings migrate once into the single
+/// canonical `graph_columns_visible` list on load.
+#[derive(Deserialize)]
+#[serde(default)]
+struct GitSettingsRaw {
+	auto_fetch_minutes:       u16,
+	auto_prune:               bool,
+	fast_forward_default:     bool,
+	default_branch_name:      String,
+	pull_mode:                PullMode,
+	initial_commits:          usize,
+	lazy_load_commits:        bool,
+	profiles:                 Vec<Profile>,
+	profile:                  Option<String>,
+	use_local_ssh_agent:      bool,
+	ssh_private_key:          String,
+	ssh_public_key:           String,
+	external_editor:          String,
+	gpg_program:              String,
+	gpg_key_id:               String,
+	sign_commits_by_default:  bool,
+	sign_tags_by_default:     bool,
+	notify_operation_success: bool,
+	notify_operation_failure: bool,
+	use_git_executable:       bool,
+	git_executable:           String,
+	show_commit_author:       Option<bool>,
+	show_commit_date:         Option<bool>,
+	show_commit_sha:          Option<bool>,
+	encoding:                 Encoding,
+	sidebar_folded:           Vec<String>,
+	graph_columns_order:      Vec<GraphColumn>,
+	graph_columns_visible:    Option<Vec<GraphColumn>>,
+	ref_column_width:         f32,
+	graph_column_width:       Option<f32>,
+	message_column_width:     Option<f32>,
+	author_column_width:      f32,
+	changes_column_width:     f32,
+	date_column_width:        f32,
+	sha_column_width:         f32,
+	inspector_width:          f32,
+	diff_split:               bool,
+	diff_file_view:           bool,
+	diff_wrap:                bool,
+	phone_diff_wrap:          bool,
+	phone_diff_split:         bool,
+	diff_image_split:         bool,
+	diff_markdown_rendered:   bool,
+	diff_whitespace:          Whitespace,
+	path_tree:                bool,
+	ai_model:                 String,
+}
+
+impl Default for GitSettingsRaw {
+	fn default() -> Self {
+		let d = GitSettings::default();
+		Self {
+			auto_fetch_minutes:       d.auto_fetch_minutes,
+			auto_prune:               d.auto_prune,
+			fast_forward_default:     d.fast_forward_default,
+			default_branch_name:      d.default_branch_name,
+			pull_mode:                d.pull_mode,
+			initial_commits:          d.initial_commits,
+			lazy_load_commits:        d.lazy_load_commits,
+			profiles:                 d.profiles,
+			profile:                  d.profile,
+			use_local_ssh_agent:      d.use_local_ssh_agent,
+			ssh_private_key:          d.ssh_private_key,
+			ssh_public_key:           d.ssh_public_key,
+			external_editor:          d.external_editor,
+			gpg_program:              d.gpg_program,
+			gpg_key_id:               d.gpg_key_id,
+			sign_commits_by_default:  d.sign_commits_by_default,
+			sign_tags_by_default:     d.sign_tags_by_default,
+			notify_operation_success: d.notify_operation_success,
+			notify_operation_failure: d.notify_operation_failure,
+			use_git_executable:       d.use_git_executable,
+			git_executable:           d.git_executable,
+			show_commit_author:       None,
+			show_commit_date:         None,
+			show_commit_sha:          None,
+			encoding:                 d.encoding,
+			sidebar_folded:           d.sidebar_folded,
+			graph_columns_order:      d.graph_columns_order,
+			graph_columns_visible:    None,
+			ref_column_width:         d.ref_column_width,
+			graph_column_width:       d.graph_column_width,
+			message_column_width:     d.message_column_width,
+			author_column_width:      d.author_column_width,
+			changes_column_width:     d.changes_column_width,
+			date_column_width:        d.date_column_width,
+			sha_column_width:         d.sha_column_width,
+			inspector_width:          d.inspector_width,
+			diff_split:               d.diff_split,
+			diff_file_view:           d.diff_file_view,
+			diff_wrap:                d.diff_wrap,
+			phone_diff_wrap:          d.phone_diff_wrap,
+			phone_diff_split:         d.phone_diff_split,
+			diff_image_split:         d.diff_image_split,
+			diff_markdown_rendered:   d.diff_markdown_rendered,
+			diff_whitespace:          d.diff_whitespace,
+			path_tree:                d.path_tree,
+			ai_model:                 d.ai_model,
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for GitSettings {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let raw = GitSettingsRaw::deserialize(deserializer)?;
+		let graph_columns_visible = if let Some(cols) = raw.graph_columns_visible {
+			normalize_visible_columns(cols)
+		} else {
+			let mut cols = vec![GraphColumn::Ref, GraphColumn::Graph, GraphColumn::Message];
+			if raw.show_commit_author.unwrap_or(false) {
+				cols.push(GraphColumn::Author);
+			}
+			if raw.show_commit_date.unwrap_or(true) {
+				cols.push(GraphColumn::Datetime);
+			}
+			if raw.show_commit_sha.unwrap_or(true) {
+				cols.push(GraphColumn::Sha);
+			}
+			cols
+		};
+		Ok(Self {
+			auto_fetch_minutes: raw.auto_fetch_minutes,
+			auto_prune: raw.auto_prune,
+			fast_forward_default: raw.fast_forward_default,
+			default_branch_name: raw.default_branch_name,
+			pull_mode: raw.pull_mode,
+			initial_commits: raw.initial_commits,
+			lazy_load_commits: raw.lazy_load_commits,
+			profiles: raw.profiles,
+			profile: raw.profile,
+			use_local_ssh_agent: raw.use_local_ssh_agent,
+			ssh_private_key: raw.ssh_private_key,
+			ssh_public_key: raw.ssh_public_key,
+			external_editor: raw.external_editor,
+			gpg_program: raw.gpg_program,
+			gpg_key_id: raw.gpg_key_id,
+			sign_commits_by_default: raw.sign_commits_by_default,
+			sign_tags_by_default: raw.sign_tags_by_default,
+			notify_operation_success: raw.notify_operation_success,
+			notify_operation_failure: raw.notify_operation_failure,
+			use_git_executable: raw.use_git_executable,
+			git_executable: raw.git_executable,
+			encoding: raw.encoding,
+			sidebar_folded: raw.sidebar_folded,
+			graph_columns_order: raw.graph_columns_order,
+			graph_columns_visible,
+			ref_column_width: raw.ref_column_width,
+			graph_column_width: raw.graph_column_width,
+			message_column_width: raw.message_column_width,
+			author_column_width: raw.author_column_width,
+			changes_column_width: raw.changes_column_width,
+			date_column_width: raw.date_column_width,
+			sha_column_width: raw.sha_column_width,
+			inspector_width: raw.inspector_width,
+			diff_split: raw.diff_split,
+			diff_file_view: raw.diff_file_view,
+			diff_wrap: raw.diff_wrap,
+			phone_diff_wrap: raw.phone_diff_wrap,
+			phone_diff_split: raw.phone_diff_split,
+			diff_image_split: raw.diff_image_split,
+			diff_markdown_rendered: raw.diff_markdown_rendered,
+			diff_whitespace: raw.diff_whitespace,
+			path_tree: raw.path_tree,
+			ai_model: raw.ai_model,
+		})
 	}
 }
 
@@ -449,5 +624,35 @@ mod tests {
 		assert_eq!(serde_json::from_str::<GitSettings>(&json).unwrap(), settings);
 		settings.set_column_width(GraphColumn::Message, None);
 		assert_eq!(settings.message_column_width, None);
+	}
+
+	#[test]
+	fn legacy_visibility_flags_normalize_on_load_to_single_canonical_field() {
+		let migrated: GitSettings =
+			serde_json::from_str(r#"{"show_commit_author": true, "show_commit_date": false}"#)
+				.unwrap();
+		assert!(migrated.column_visible(GraphColumn::Author));
+		assert!(!migrated.column_visible(GraphColumn::Datetime));
+		assert!(migrated.column_visible(GraphColumn::Sha));
+		assert!(!migrated.column_visible(GraphColumn::Changes));
+
+		let written = serde_json::to_string(&migrated).unwrap();
+		assert!(written.contains("graph_columns_visible"));
+		assert!(!written.contains("show_commit_author"));
+		assert!(!written.contains("show_commit_date"));
+		assert!(!written.contains("show_commit_sha"));
+
+		// Explicit `graph_columns_visible` takes precedence over leftover legacy
+		// keys and deduplicates entries.
+		let canonical: GitSettings = serde_json::from_str(
+			r#"{"show_commit_author": true, "graph_columns_visible": ["message", "changes", "message"]}"#,
+		)
+		.unwrap();
+		assert_eq!(
+			canonical.graph_columns_visible,
+			vec![GraphColumn::Message, GraphColumn::Changes,]
+		);
+		assert!(!canonical.column_visible(GraphColumn::Author));
+		assert!(canonical.column_visible(GraphColumn::Changes));
 	}
 }

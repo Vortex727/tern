@@ -325,7 +325,7 @@ pub fn commit_stats(repo: &Repo, ids: &[String]) -> Result<Vec<(Oid, CommitStat)
 			"--numstat",
 			"-z",
 			"--no-show-signature",
-			"--format=%x1e%H%x00",
+			"--format=%x00%x1e%H%x00",
 		],
 		Some(stdin.as_bytes()),
 	)?;
@@ -333,20 +333,38 @@ pub fn commit_stats(repo: &Repo, ids: &[String]) -> Result<Vec<(Oid, CommitStat)
 	Ok(parse_commit_stats_z(&text))
 }
 
-/// Parses `git log --no-walk --numstat -z --format=%x1e%H%x00` output into
-/// `(oid, CommitStat)` pairs.
+/// Parses `git log --no-walk --numstat -z --format=%x00%x1e%H%x00` output into
+/// `(oid, CommitStat)` pairs by framing commit headers strictly at NUL token
+/// boundaries and consuming both rename operands before inspecting the next
+/// token.
 fn parse_commit_stats_z(out: &str) -> Vec<(Oid, CommitStat)> {
 	let mut result = Vec::new();
-	for record in out.split('\x1e') {
-		if record.is_empty() {
+	let mut current: Option<(Oid, CommitStat)> = None;
+	let mut tokens = out.split('\0');
+	while let Some(tok) = tokens.next() {
+		let line = tok.trim_start_matches('\n');
+		if line.is_empty() {
 			continue;
 		}
-		let mut tokens = record.split('\0');
-		let Some(id) = tokens.next().map(str::trim).filter(|s| !s.is_empty()) else {
+		if let Some(oid) = line.strip_prefix('\x1e')
+			&& !oid.contains('\t')
+		{
+			let oid = oid.trim();
+			if !oid.is_empty() {
+				if let Some(done) = current.take() {
+					result.push(done);
+				}
+				current = Some((oid.to_owned(), CommitStat::default()));
+			}
+			continue;
+		}
+		let Some((_, stat)) = current.as_mut() else {
 			continue;
 		};
-		let stat = parse_numstat_tokens(&mut tokens);
-		result.push((id.to_owned(), stat));
+		parse_numstat_record(line, &mut tokens, stat);
+	}
+	if let Some(done) = current {
+		result.push(done);
 	}
 	result
 }
@@ -354,37 +372,41 @@ fn parse_commit_stats_z(out: &str) -> Vec<(Oid, CommitStat)> {
 /// Parses a single commit's `-z --numstat` stream into one [`CommitStat`].
 fn parse_numstat_z(out: &str) -> CommitStat {
 	let mut tokens = out.split('\0');
-	parse_numstat_tokens(&mut tokens)
-}
-
-/// Accumulates `-z --numstat` tokens (`adds\tdels\tpath`, or empty path
-/// followed by old and new paths for renames) into a [`CommitStat`].
-fn parse_numstat_tokens<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> CommitStat {
 	let mut stat = CommitStat::default();
 	while let Some(tok) = tokens.next() {
 		let line = tok.trim_start_matches('\n');
 		if line.is_empty() {
 			continue;
 		}
-		let mut parts = line.splitn(3, '\t');
-		let (Some(adds), Some(dels), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-			continue;
-		};
-		if path.is_empty() {
-			// Rename in `-z --numstat`: old path then new path follow as two NUL
-			// tokens.
-			let _ = tokens.next();
-			let _ = tokens.next();
-		}
-		stat.files = stat.files.saturating_add(1);
-		stat.additions = stat
-			.additions
-			.saturating_add(adds.parse::<u32>().unwrap_or(0));
-		stat.deletions = stat
-			.deletions
-			.saturating_add(dels.parse::<u32>().unwrap_or(0));
+		parse_numstat_record(line, &mut tokens, &mut stat);
 	}
 	stat
+}
+
+/// Consumes one `-z --numstat` record (`adds\tdels\tpath`, or empty path
+/// followed by old and new path tokens for renames) into `stat`.
+fn parse_numstat_record<'a>(
+	line: &str,
+	tokens: &mut impl Iterator<Item = &'a str>,
+	stat: &mut CommitStat,
+) {
+	let mut parts = line.splitn(3, '\t');
+	let (Some(adds), Some(dels), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+		return;
+	};
+	if path.is_empty() {
+		// Rename in `-z --numstat`: old path then new path follow as two NUL
+		// tokens; consume both before testing any subsequent token for a header.
+		let _ = tokens.next();
+		let _ = tokens.next();
+	}
+	stat.files = stat.files.saturating_add(1);
+	stat.additions = stat
+		.additions
+		.saturating_add(adds.parse::<u32>().unwrap_or(0));
+	stat.deletions = stat
+		.deletions
+		.saturating_add(dels.parse::<u32>().unwrap_or(0));
 }
 
 /// The combined change of the inclusive selection `oldest..=newest`:
@@ -2826,6 +2848,39 @@ mod tests {
 		let by_id: HashMap<_, _> = stats.into_iter().collect();
 		assert_eq!(by_id[&first], CommitStat { files: 1, additions: 3, deletions: 0 });
 		assert_eq!(by_id[&second], CommitStat { files: 1, additions: 1, deletions: 2 });
+
+		// Paths containing literal 0x1e record-separator bytes (including a
+		// following file and a rename operand starting with 0x1e) must not
+		// split the commit record or drop subsequent files.
+		let sep_raw = concat!(
+			"\x00\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00\n",
+			"1\t0\taa\x1ezz\x00",
+			"2\t1\t\x00\x1ecccccccccccccccccccccccccccccccccccccccc\x00new\x1epath\x00",
+			"5\t3\tafter.txt\x00",
+			"\x00\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x00",
+		);
+		assert_eq!(parse_commit_stats_z(sep_raw), vec![
+			("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), CommitStat {
+				files:     3,
+				additions: 8,
+				deletions: 4,
+			},),
+			("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), CommitStat::default(),),
+		]);
+
+		// External-git integration test with a literal 0x1e filename followed
+		// by another changed file in the same commit (and a second commit in
+		// the same batch).
+		t.write("aa\x1ezz", "sep1\nsep2\n");
+		t.write("z_after.txt", "after1\nafter2\nafter3\n");
+		t.git(&["add", "-A"]);
+		t.git(&["commit", "-q", "-m", "record separator path"]);
+		let third = t.git(&["rev-parse", "HEAD"]).trim().to_owned();
+		let ext_stats = commit_stats(&t.repo, &[third.clone(), second.clone()]).unwrap();
+		assert_eq!(ext_stats.len(), 2);
+		let ext_by_id: HashMap<_, _> = ext_stats.into_iter().collect();
+		assert_eq!(ext_by_id[&third], CommitStat { files: 2, additions: 5, deletions: 0 });
+		assert_eq!(ext_by_id[&second], CommitStat { files: 1, additions: 1, deletions: 2 });
 
 		// Option-like, empty, or multiline commit ids are rejected before
 		// invoking git.

@@ -332,7 +332,39 @@ fn fetching(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 
 /// Graph columns, diffs, encoding and panel sizes.
 fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_git::graph::GraphColumn;
+
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.graph_columns"));
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.branch_tag"),
+		&stencil_i18n::tr!("git.graph.branch_tag_desc"),
+		|s| s.git.column_visible(GraphColumn::Ref),
+		|s, v| s.git.set_column_visible(GraphColumn::Ref, v),
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.graph"),
+		&stencil_i18n::tr!("git.graph.graph_desc"),
+		|s| s.git.column_visible(GraphColumn::Graph),
+		|s, v| s.git.set_column_visible(GraphColumn::Graph, v),
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.commit_message"),
+		&stencil_i18n::tr!("git.graph.commit_message_desc"),
+		|s| s.git.column_visible(GraphColumn::Message),
+		|s, v| s.git.set_column_visible(GraphColumn::Message, v),
+	);
 	switch(
 		doc,
 		prefs,
@@ -340,14 +372,18 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.author"),
 		&stencil_i18n::tr!("prefs.git.avatar_and_name_of_each_commit_s"),
-		|s| {
-			s.git
-				.column_visible(stencil_git::graph::GraphColumn::Author)
-		},
-		|s, v| {
-			s.git
-				.set_column_visible(stencil_git::graph::GraphColumn::Author, v);
-		},
+		|s| s.git.column_visible(GraphColumn::Author),
+		|s, v| s.git.set_column_visible(GraphColumn::Author, v),
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("git.graph.changes"),
+		&stencil_i18n::tr!("git.graph.changes_desc"),
+		|s| s.git.column_visible(GraphColumn::Changes),
+		|s, v| s.git.set_column_visible(GraphColumn::Changes, v),
 	);
 	switch(
 		doc,
@@ -356,14 +392,8 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.date"),
 		&stencil_i18n::tr!("prefs.git.when_each_commit_was_made"),
-		|s| {
-			s.git
-				.column_visible(stencil_git::graph::GraphColumn::Datetime)
-		},
-		|s, v| {
-			s.git
-				.set_column_visible(stencil_git::graph::GraphColumn::Datetime, v);
-		},
+		|s| s.git.column_visible(GraphColumn::Datetime),
+		|s, v| s.git.set_column_visible(GraphColumn::Datetime, v),
 	);
 	switch(
 		doc,
@@ -372,11 +402,8 @@ fn views(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		sec,
 		&stencil_i18n::tr!("prefs.git.sha"),
 		&stencil_i18n::tr!("prefs.git.the_abbreviated_commit_id"),
-		|s| s.git.column_visible(stencil_git::graph::GraphColumn::Sha),
-		|s, v| {
-			s.git
-				.set_column_visible(stencil_git::graph::GraphColumn::Sha, v);
-		},
+		|s| s.git.column_visible(GraphColumn::Sha),
+		|s, v| s.git.set_column_visible(GraphColumn::Sha, v),
 	);
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.git.diffs"));

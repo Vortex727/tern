@@ -1726,7 +1726,19 @@ impl RepoSession {
 						return self.pick_commit(id, false, false);
 					};
 					let (lo, hi) = (a.min(b), a.max(b));
-					visible[lo..=hi]
+					let slice = &visible[lo..=hi];
+					// `Job::Range` diffs the contiguous span `oldest^..newest`.
+					// When hidden commits sit between `anchor` and `id`, avoid
+					// forming a gapped range whose inspector diff would include
+					// unselected hidden commits.
+					let contiguous = slice
+						.first()
+						.zip(slice.last())
+						.is_some_and(|(&first, &last)| last.saturating_sub(first) + 1 == slice.len());
+					if !contiguous {
+						return self.pick_commit(id, false, false);
+					}
+					slice
 						.iter()
 						.map(|&i| self.snap.commits[i].id.clone())
 						.collect()
@@ -1751,6 +1763,16 @@ impl RepoSession {
 					ids.push(id.to_owned());
 				}
 				ids.sort_by_key(|i| index(i).unwrap_or(usize::MAX));
+				if self.is_graph_filtered() && ids.len() > 1 {
+					let contiguous = ids
+						.first()
+						.and_then(|f| index(f))
+						.zip(ids.last().and_then(|l| index(l)))
+						.is_some_and(|(first, last)| last.saturating_sub(first) + 1 == ids.len());
+					if !contiguous {
+						return self.pick_commit(id, false, false);
+					}
+				}
 				Some(ids)
 			},
 			_ => Some(vec![id.to_owned()]),
@@ -4525,5 +4547,73 @@ mod tests {
 				deletions: 0,
 			})
 		);
+	}
+
+	#[test]
+	fn filtered_range_selection_never_pulls_hidden_commit_files_into_inspector() {
+		let repo = TempRepo::new("filtered-range", 0);
+		let commit_as = |file: &str, body: &str, msg: &str, name: &str, email: &str| {
+			repo.write(file, body);
+			repo.git(&["add", "-A"]);
+			repo.git(&[
+				"-c",
+				&format!("user.name={name}"),
+				"-c",
+				&format!("user.email={email}"),
+				"commit",
+				"-q",
+				"-m",
+				msg,
+			]);
+			repo.git(&["rev-parse", "HEAD"])
+		};
+		let c_oid = commit_as("c.txt", "c\n", "commit C", "Ada", "ada@example.com");
+		let _b_oid = commit_as("b_only.txt", "secret\n", "commit B", "Bob", "bob@example.com");
+		let a_oid = commit_as("a.txt", "a\n", "commit A", "Ada", "ada@example.com");
+		let a2_oid = commit_as("a2.txt", "a2\n", "commit A2", "Ada", "ada@example.com");
+
+		let (mut s, mut notes) = open(&repo);
+		assert_eq!(s.snap.commits.len(), 4);
+		s.toggle_author_filter("ada@example.com");
+		assert_eq!(s.visible_commits(), vec![0, 1, 3]);
+
+		// Contiguous visible commits (A2, A) form a valid range whose diff
+		// contains only their files and never touches hidden B's `b_only.txt`.
+		s.select_commit(&a2_oid, false, false);
+		s.select_commit(&a_oid, true, false);
+		settle(&mut s, &mut notes, |s| s.range.is_some());
+		assert!(
+			matches!(&s.sel, Selection::Commits { ids, .. } if ids == &[a2_oid.clone(), a_oid.clone()])
+		);
+		let range_files: Vec<&str> = s
+			.range
+			.as_ref()
+			.unwrap()
+			.files
+			.iter()
+			.map(|f| f.path.as_str())
+			.collect();
+		assert!(range_files.contains(&"a2.txt") && range_files.contains(&"a.txt"));
+		assert!(!range_files.contains(&"b_only.txt"));
+
+		// Spanning hidden commit B (A -> C) must not load a range diff that
+		// includes `b_only.txt`.
+		s.select_commit(&a_oid, false, false);
+		s.select_commit(&c_oid, true, false);
+		settle(&mut s, &mut notes, |s| s.detail.as_ref().is_some_and(|d| d.id == c_oid));
+		assert!(s.range.is_none(), "non-contiguous filtered Shift-click must not load gapped range");
+		assert!(
+			matches!(&s.sel, Selection::Commits { ids, .. } if ids == std::slice::from_ref(&c_oid))
+		);
+		let detail_files: Vec<&str> = s
+			.detail
+			.as_ref()
+			.unwrap()
+			.files
+			.iter()
+			.map(|f| f.path.as_str())
+			.collect();
+		assert_eq!(detail_files, vec!["c.txt"]);
+		assert!(!detail_files.contains(&"b_only.txt"));
 	}
 }

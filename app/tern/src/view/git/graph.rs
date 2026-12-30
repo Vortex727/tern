@@ -37,7 +37,7 @@ use std::{
 use stencil_color::{Rgb8, Rgba};
 use stencil_git::{
 	graph::{
-		DEFAULT_COLUMN_ORDER, GraphColumn, RowStatsConstraints, SearchMode, Segment, Y,
+		AuthorEntry, DEFAULT_COLUMN_ORDER, GraphColumn, RowStatsConstraints, SearchMode, Segment, Y,
 		changes_glass_bar_pcts, format_compact_delta, format_files_count, redistribute_resize,
 		reorder_columns, unique_authors,
 	},
@@ -50,8 +50,8 @@ use stencil_i18n::tr;
 use stencil_kit::{Empty, MenuItem, Theme};
 use stencil_math::Vec2;
 use stencil_ui::{
-	Document, Event, EventKind, Items, Key, NodeId, PaintCx, Painted, PointerButton,
-	RetainedComponent, ScrollBehavior, Tag,
+	Document, Event, EventKind, ItemSelection, Items, Key, NodeId, PaintCx, Painted, PointerButton,
+	RetainedComponent, ScrollBehavior, ScrollBlock, Tag,
 	css::{Length, Property as P, Transform},
 	gfx,
 	top_layer::LayerTier,
@@ -466,6 +466,11 @@ struct ColDrag {
 	target: Option<(GraphColumn, bool)>,
 }
 
+/// Uniform row height for the virtualized Author filter popover list (px).
+const AF_ROW_H: f32 = 38.0;
+/// Maximum viewport height for the virtualized Author filter popover list (px).
+const AF_LIST_MAX_H: f32 = 248.0;
+
 /// Open Author filter popover anchored to the Author column header.
 #[derive(Clone, Debug)]
 struct AuthorPop {
@@ -475,8 +480,12 @@ struct AuthorPop {
 	anchor:    NodeId,
 	/// The search input inside the popover.
 	input:     NodeId,
+	/// The virtualized `.kg-af-list` container inside the popover.
+	list:      NodeId,
 	/// Current search query filtering the author list inside the popover.
 	query:     String,
+	/// Current filtered author entries backing the virtual list.
+	authors:   Rc<Vec<AuthorEntry>>,
 	/// Last rendered author row count, used to reposition a top-flipped popover
 	/// when filtering changes its height.
 	row_count: Option<usize>,
@@ -508,7 +517,7 @@ enum Foot {
 }
 
 impl Foot {
-	fn for_repo(repo: Option<&RepoSession>) -> Self {
+	fn for_repo(repo: Option<&RepoSession>, phone: bool) -> Self {
 		let Some(repo) = repo else {
 			return Self::None;
 		};
@@ -521,7 +530,7 @@ impl Foot {
 			}
 		} else if repo.loading_more() {
 			Self::Loading
-		} else if repo.is_graph_filtered() && repo.visible_commits().is_empty() {
+		} else if !phone && repo.is_graph_filtered() && repo.visible_commits().is_empty() {
 			Self::FilteredEmpty { has_more: snap.has_more }
 		} else if snap.has_more {
 			Self::More
@@ -866,6 +875,9 @@ fn on_action(app: &mut Tern, id: u64, action: &GraphAction) {
 			app.render();
 		},
 		GraphAction::ToggleSearchMode => {
+			if crate::view::phone::on(app) {
+				return;
+			}
 			super::with_repo(app, id, |repo, _| repo.toggle_search_mode());
 			app.render();
 		},
@@ -1048,7 +1060,7 @@ fn history_view(
 	if opening && let Some(s) = search {
 		ui.set_input_value(input, &s.query);
 	}
-	let next = Foot::for_repo(repo);
+	let next = Foot::for_repo(repo, phone);
 	ui.memo::<Foot, _>(foot, next, |doc, node| set_foot(doc, node, next));
 	let handle = HistoryHandle { input, track, scroller, rows };
 	if !mount {
@@ -1200,8 +1212,8 @@ fn unmount_row(doc: &mut Document, id: u64, el: NodeId) {
 
 /// Syncs git block `id`'s graph with its repository.
 pub fn sync(app: &mut Tern, id: u64) {
-	project(app, id);
 	sync_phone(app, id);
+	project(app, id);
 	sync_cols(app, id);
 	sync_model(app, id);
 	refresh(app, id);
@@ -1231,10 +1243,27 @@ fn repaint_lanes(app: &mut Tern, id: u64) {
 	}
 }
 
-/// Follows the phone shell coming or going: the rows refill as the phone's
-/// two-line rows (or the desktop's) and the lanes repaint.
+/// Follows the phone shell coming or going: clears desktop-only graph filters
+/// (author filter and search Filter mode) on phone so phone History never
+/// inherits hidden commits it has no toggle to clear, refills rows for the
+/// phone's two-line layout, and repaints lanes.
 fn sync_phone(app: &mut Tern, id: u64) {
 	let on = crate::view::phone::on(app);
+	if on {
+		close_author_popover(app, id);
+		super::with_repo(app, id, |repo, _| {
+			if repo.has_author_filter() {
+				repo.clear_author_filter();
+			}
+			if repo
+				.search
+				.as_ref()
+				.is_some_and(|s| s.mode == SearchMode::Filter)
+			{
+				repo.set_search_mode(SearchMode::Normal);
+			}
+		});
+	}
 	let Some(g) = graph_mut(&mut app.stage, id) else {
 		return;
 	};
@@ -1243,9 +1272,6 @@ fn sync_phone(app: &mut Tern, id: u64) {
 	}
 	g.phone.set(on);
 	g.epoch += 1;
-	if on {
-		close_author_popover(app, id);
-	}
 	repaint_lanes(app, id);
 }
 
@@ -1433,7 +1459,6 @@ fn sync_cols(app: &mut Tern, id: u64) {
 #[derive(Clone, PartialEq)]
 struct HeaderState {
 	cols:                 Cols,
-	stats_loading:        bool,
 	author_filter_active: bool,
 	drag_col:             Option<GraphColumn>,
 	drop_target:          Option<(GraphColumn, bool)>,
@@ -1455,13 +1480,12 @@ fn sync_header(app: &mut Tern, id: u64) {
 	let Some(cols) = app.ui.state::<Cols>(root).cloned() else {
 		return;
 	};
-	let (stats_loading, author_filter_active) =
-		super::repo(app, id).map_or((false, false), |r| (r.stats_loading, r.has_author_filter()));
+	let author_filter_active = super::repo(app, id).is_some_and(RepoSession::has_author_filter);
 	let (drag_col, drop_target) = g
 		.col_drag
 		.filter(|d| d.active)
 		.map_or((None, None), |d| (Some(d.col), d.target));
-	let next = HeaderState { cols, stats_loading, author_filter_active, drag_col, drop_target };
+	let next = HeaderState { cols, author_filter_active, drag_col, drop_target };
 	app.ui
 		.memo::<HeaderState, _>(track, next.clone(), |doc, track_node| {
 			let n = next.cols.visible.len();
@@ -1479,15 +1503,13 @@ fn sync_header(app: &mut Tern, id: u64) {
 						next.cols.graph_content_w,
 						next.cols.scrollbar_w,
 					);
-					let show_spin = col == GraphColumn::Changes && next.stats_loading;
 					let show_author_btn = col == GraphColumn::Author;
-					let has_acts = show_spin || show_author_btn;
-					(idx, col, is_last, collapsed, show_spin, show_author_btn, has_acts)
+					(idx, col, is_last, collapsed, show_author_btn)
 				})
 				.collect();
 			ui!(patch doc, track_node =>
 				<div class="kg-track">
-					for (idx, col, is_last, collapsed, show_spin, show_author_btn, has_acts) in items, key = col {
+					for (idx, col, is_last, collapsed, show_author_btn) in items, key = col {
 						<div class={format!("kg-h {}", col_class(col))}
 							class:collapsed={collapsed}
 							class:last={is_last}
@@ -1512,28 +1534,23 @@ fn sync_header(app: &mut Tern, id: u64) {
 							}}>
 							if !collapsed {
 								<span class="kg-hl">{col_label(col)}</span>
-							} else if !has_acts {
+							} else if !show_author_btn {
 								<span class="kg-h-ic" title={col_label(col)}><i:{col_icon(col)}/></span>
 							}
-							if has_acts {
+							if show_author_btn {
 								<span class="kg-h-acts">
-									if show_spin {
-										<span class="kg-h-spin" title={tr!("git.graph.loading_changes")}/>
-									}
-									if show_author_btn {
-										<button class="icon-btn kg-h-btn"
-											class:active={next.author_filter_active}
-											title={tr!("git.graph.filter_by_author")}
-											aria-label={tr!("git.graph.filter_by_author")}
-											on:pointerdown={|_, ev: &mut Event| ev.stop()}
-											on:click={move |doc: &mut Document, ev: &mut Event| {
-												ev.stop();
-												let anchor = ev.current;
-												crate::view::defer(doc, move |app| {
-													toggle_author_popover(app, id, anchor);
-												});
-											}}><i:funnel/></button>
-									}
+									<button class="icon-btn kg-h-btn"
+										class:active={next.author_filter_active}
+										title={tr!("git.graph.filter_by_author")}
+										aria-label={tr!("git.graph.filter_by_author")}
+										on:pointerdown={|_, ev: &mut Event| ev.stop()}
+										on:click={move |doc: &mut Document, ev: &mut Event| {
+											ev.stop();
+											let anchor = ev.current;
+											crate::view::defer(doc, move |app| {
+												toggle_author_popover(app, id, anchor);
+											});
+										}}><i:funnel/></button>
 								</span>
 							}
 							if !is_last {
@@ -1629,7 +1646,7 @@ fn sync_model(app: &mut Tern, id: u64) {
 		}
 		return;
 	};
-	let filtered = repo.is_graph_filtered();
+	let filtered = !crate::view::phone::on(app) && repo.is_graph_filtered();
 	let next_visible = filtered.then(|| Rc::new(repo.visible_commits()));
 	let next_wips = if filtered {
 		Vec::new()
@@ -2449,6 +2466,7 @@ fn fill(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) -> Optio
 	let mut summary_cell: Option<NodeId> = None;
 	let commit = commit_fill.as_ref().map(|c| c.commit);
 	let wip_row = wip_fill.is_some();
+	let wip_has_msg = order.contains(&GraphColumn::Message);
 	let mut ref_chips = commit_fill.as_mut().map(|c| std::mem::take(&mut c.chips));
 	let mut more_info = commit_fill.as_mut().filter(|c| c.hidden_len > 0).map(|c| {
 		(
@@ -2463,11 +2481,99 @@ fn fill(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) -> Optio
 	ui!(patch doc, root =>
 		<div class="kg-row" class:wip={wip_row} class:local={local} title={row_title}>
 			if let Some(w) = &wip_fill {
-				for col in order.iter().copied(), key = col {
-					<div class={format!("kg-c {}", col_class(col))} title={Option::<String>::None}>
-						match col {
-							GraphColumn::Ref => {
-								if !on_phone && let Some(chip) = &w.chip {
+				if wip_has_msg {
+					for col in order.iter().copied(), key = col {
+						<div class={format!("kg-c {}", col_class(col))} title={Option::<String>::None}>
+							match col {
+								GraphColumn::Ref => {
+									if !on_phone && let Some(chip) = &w.chip {
+										<div class="kg-chips">
+											<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
+												class:head={chip.head} title={chip.title()}>
+												<i:{chip.icon()}/>
+												<span class="nm">{chip.name.clone()}</span>
+											</span>
+										</div>
+									}
+								},
+								GraphColumn::Message => {
+									if w.wip.linked.is_none() {
+										<span class="kg-wip-ic"><i:pen/></span>
+										<span class="kg-subj">{w.label.clone()}</span>
+										<span class="kg-counts">
+											if w.wip.conflicts > 0 {
+												<span class="cnt cf">{tr!("git.graph.count_plural_one_conflict_other_conflicts", count = w.wip.conflicts)}</span>
+											}
+											if w.wip.staged > 0 {
+												<span class="cnt st">{tr!("git.graph.value_staged", value = w.wip.staged)}</span>
+											}
+											if w.wip.unstaged > 0 {
+												<span class="cnt un">{tr!("git.graph.value_unstaged", value = w.wip.unstaged)}</span>
+											}
+										</span>
+									} else {
+										if let Some(icon) = w.icon {
+											<span class="kg-wip-ic wt"><i:{icon}/></span>
+										}
+										<span class="kg-subj">{w.linked_title.clone()}</span>
+										<span class="kg-counts">
+											if on_phone && let Some(chip) = &w.chip {
+												<div class="kg-chips">
+													<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
+														class:head={chip.head} title={chip.title()}>
+														<i:{chip.icon()}/>
+														<span class="nm">{chip.name.clone()}</span>
+													</span>
+												</div>
+											}
+											<span class="cnt wt">{tr!("git.graph.count_plural_one_change_other_changes", count = w.wip.staged)}</span>
+										</span>
+									}
+								},
+								GraphColumn::Graph
+								| GraphColumn::Author
+								| GraphColumn::Changes
+								| GraphColumn::Datetime
+								| GraphColumn::Sha => {},
+							}
+						</div>
+					}
+				} else {
+					for col in order.iter().copied().filter(|&c| matches!(c, GraphColumn::Ref | GraphColumn::Graph)), key = col {
+						<div class={format!("kg-c {}", col_class(col))} title={Option::<String>::None}>
+							if col == GraphColumn::Ref && !on_phone && let Some(chip) = &w.chip {
+								<div class="kg-chips">
+									<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
+										class:head={chip.head} title={chip.title()}>
+										<i:{chip.icon()}/>
+										<span class="nm">{chip.name.clone()}</span>
+									</span>
+								</div>
+							}
+						</div>
+					}
+					<div class="kg-c kg-wip-body" title={Option::<String>::None}>
+						if w.wip.linked.is_none() {
+							<span class="kg-wip-ic"><i:pen/></span>
+							<span class="kg-subj">{w.label.clone()}</span>
+							<span class="kg-counts">
+								if w.wip.conflicts > 0 {
+									<span class="cnt cf">{tr!("git.graph.count_plural_one_conflict_other_conflicts", count = w.wip.conflicts)}</span>
+								}
+								if w.wip.staged > 0 {
+									<span class="cnt st">{tr!("git.graph.value_staged", value = w.wip.staged)}</span>
+								}
+								if w.wip.unstaged > 0 {
+									<span class="cnt un">{tr!("git.graph.value_unstaged", value = w.wip.unstaged)}</span>
+								}
+							</span>
+						} else {
+							if let Some(icon) = w.icon {
+								<span class="kg-wip-ic wt"><i:{icon}/></span>
+							}
+							<span class="kg-subj">{w.linked_title.clone()}</span>
+							<span class="kg-counts">
+								if on_phone && let Some(chip) = &w.chip {
 									<div class="kg-chips">
 										<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
 											class:head={chip.head} title={chip.title()}>
@@ -2476,46 +2582,8 @@ fn fill(doc: &mut Document, src: &RowSource, root: NodeId, item: usize) -> Optio
 										</span>
 									</div>
 								}
-							},
-							GraphColumn::Message => {
-								if w.wip.linked.is_none() {
-									<span class="kg-wip-ic"><i:pen/></span>
-									<span class="kg-subj">{w.label.clone()}</span>
-									<span class="kg-counts">
-										if w.wip.conflicts > 0 {
-											<span class="cnt cf">{tr!("git.graph.count_plural_one_conflict_other_conflicts", count = w.wip.conflicts)}</span>
-										}
-										if w.wip.staged > 0 {
-											<span class="cnt st">{tr!("git.graph.value_staged", value = w.wip.staged)}</span>
-										}
-										if w.wip.unstaged > 0 {
-											<span class="cnt un">{tr!("git.graph.value_unstaged", value = w.wip.unstaged)}</span>
-										}
-									</span>
-								} else {
-									if let Some(icon) = w.icon {
-										<span class="kg-wip-ic wt"><i:{icon}/></span>
-									}
-									<span class="kg-subj">{w.linked_title.clone()}</span>
-									<span class="kg-counts">
-										if on_phone && let Some(chip) = &w.chip {
-											<div class="kg-chips">
-												<span class={format!("kg-chip {} l{}", chip.class(), w.wip.color)}
-													class:head={chip.head} title={chip.title()}>
-													<i:{chip.icon()}/>
-													<span class="nm">{chip.name.clone()}</span>
-												</span>
-											</div>
-										}
-										<span class="cnt wt">{tr!("git.graph.count_plural_one_change_other_changes", count = w.wip.staged)}</span>
-									</span>
-								}
-							},
-							GraphColumn::Graph
-							| GraphColumn::Author
-							| GraphColumn::Changes
-							| GraphColumn::Datetime
-							| GraphColumn::Sha => {},
+								<span class="cnt wt">{tr!("git.graph.count_plural_one_change_other_changes", count = w.wip.staged)}</span>
+							</span>
 						}
 					</div>
 				}
@@ -3383,7 +3451,9 @@ fn toggle_author_popover(app: &mut Tern, id: u64, anchor: NodeId) {
 			layer,
 			anchor,
 			input: NodeId::default(),
+			list: NodeId::default(),
 			query: String::new(),
+			authors: Rc::default(),
 			row_count: None,
 		});
 	}
@@ -3397,6 +3467,66 @@ fn toggle_author_popover(app: &mut Tern, id: u64, anchor: NodeId) {
 			&& doc.contains(input)
 		{
 			stencil_kit::focus::focus(doc, input);
+		}
+		crate::view::defer_tracked(doc, move |app| {
+			request_author_popover_avatars(app, id);
+		});
+	});
+}
+
+/// Requests avatar fetches only for the currently mounted/wanted rows of git
+/// block `id`'s virtualized Author filter popover (never eagerly for every
+/// loaded author).
+fn request_author_popover_avatars(app: &Tern, id: u64) {
+	let Some((list, authors)) = graph(&app.stage, id)
+		.and_then(|g| g.author_pop.as_ref())
+		.map(|p| (p.list, Rc::clone(&p.authors)))
+	else {
+		return;
+	};
+	if !app.ui.contains(list) || authors.is_empty() {
+		return;
+	}
+	let wanted = app.ui.wanted_items(list);
+	let end = wanted.end.min(authors.len());
+	let start = wanted.start.min(end);
+	for entry in &authors[start..end] {
+		if !entry.email.is_empty() {
+			app.git.avatars.request(&app.session.repos, &entry.email);
+		}
+	}
+}
+
+/// Moves keyboard focus to virtualized author row `index` inside `list`,
+/// pinning and revealing it first if off-screen.
+fn focus_author_row(doc: &mut Document, list: NodeId, index: usize) {
+	if !doc.contains(list) {
+		return;
+	}
+	doc.pin_item(list, Some(index));
+	doc.reveal_item(list, index, ScrollBlock::Nearest);
+	let idx_str = index.to_string();
+	let find_btn = |doc: &Document, list: NodeId, idx_str: &str| {
+		doc.children(list).iter().copied().find(|&child| {
+			doc.attr(child, "data-idx")
+				.and_then(|v| v.text())
+				.is_some_and(|t| t == idx_str)
+		})
+	};
+	if let Some(btn) = find_btn(doc, list, &idx_str) {
+		stencil_kit::focus::focus(doc, btn);
+		return;
+	}
+	doc.after_layout(list, move |doc| {
+		if !doc.contains(list) {
+			return;
+		}
+		if let Some(btn) = doc.children(list).iter().copied().find(|&child| {
+			doc.attr(child, "data-idx")
+				.and_then(|v| v.text())
+				.is_some_and(|t| t == idx_str)
+		}) {
+			stencil_kit::focus::focus(doc, btn);
 		}
 	});
 }
@@ -3424,8 +3554,8 @@ fn place_author_popover(doc: &mut Document, pop: NodeId, anchor: NodeId) {
 		.set(P::Top, z.local(top));
 }
 
-/// Refreshes the open Author filter popover's filtered author list and clear
-/// state.
+/// Refreshes the open Author filter popover's virtualized author list and
+/// clear state.
 fn sync_author_popover(app: &mut Tern, id: u64) {
 	let Some(pop) = graph(&app.stage, id).and_then(|g| g.author_pop.clone()) else {
 		return;
@@ -3445,40 +3575,41 @@ fn sync_author_popover(app: &mut Tern, id: u64) {
 		return;
 	};
 	let needle = pop.query.trim().to_lowercase();
-	let authors: Vec<_> = unique_authors(&repo.snap.commits)
-		.into_iter()
-		.filter(|a| {
-			needle.is_empty()
-				|| a.name.to_lowercase().contains(&needle)
-				|| a.email.to_lowercase().contains(&needle)
-		})
-		.collect();
-	for a in &authors {
-		if !a.email.is_empty() {
-			app.git.avatars.request(&app.session.repos, &a.email);
-		}
-	}
-	let selected = repo.author_filter.clone();
+	let authors: Rc<Vec<AuthorEntry>> = Rc::new(
+		unique_authors(&repo.snap.commits)
+			.into_iter()
+			.filter(|a| {
+				needle.is_empty()
+					|| a.name.to_lowercase().contains(&needle)
+					|| a.email.to_lowercase().contains(&needle)
+			})
+			.collect(),
+	);
+	let selected = Rc::new(repo.author_filter.clone());
 	let has_filter = !selected.is_empty();
 	let images = app.git.avatars.images();
 	let layer = pop.layer;
-	let rows: Vec<_> = authors
-		.into_iter()
-		.map(|a| {
-			let on = selected.contains(&a.key);
-			let label = if a.name.is_empty() {
-				a.email.clone()
-			} else {
-				a.name.clone()
-			};
-			(a, label, on)
-		})
-		.collect();
-	let row_count = rows.len();
+	let row_count = authors.len();
+	#[expect(clippy::cast_precision_loss, reason = "popover row count fits comfortably in f32")]
+	let list_h = (row_count as f32 * AF_ROW_H).min(AF_LIST_MAX_H);
+	let row_authors = Rc::clone(&authors);
+	let row_selected = Rc::clone(&selected);
+	let row_images = Rc::clone(&images);
 	let mut input = NodeId::default();
+	let mut list: Option<NodeId> = None;
 	ui!(patch &mut app.ui, layer =>
 		<layer class="pop kg-af-pop" role="dialog" tier={LayerTier::Popover} dismiss={Some(pop.anchor)}
-			aria-label={tr!("git.graph.filter_by_author")}>
+			aria-label={tr!("git.graph.filter_by_author")}
+			on:keydown={move |doc: &mut Document, ev: &mut Event| {
+				if ev.key == Some(Key::Escape) {
+					ev.prevent();
+					ev.stop();
+					crate::view::defer(doc, move |app| {
+						close_author_popover(app, id);
+						focus(app, id);
+					});
+				}
+			}}>
 			<div class="kg-af-head">
 				<input ref={&mut input} class="kg-af-in"
 					placeholder={tr!("git.graph.filter_authors")}
@@ -3493,12 +3624,13 @@ fn sync_author_popover(app: &mut Tern, id: u64) {
 						});
 					}}
 					on:keydown={move |doc: &mut Document, ev: &mut Event| {
-						if ev.key == Some(Key::Escape) {
+						if ev.key == Some(Key::Down) && row_count > 0 {
 							ev.prevent();
 							ev.stop();
 							crate::view::defer(doc, move |app| {
-								close_author_popover(app, id);
-								focus(app, id);
+								if let Some(list) = graph(&app.stage, id).and_then(|g| g.author_pop.as_ref()).map(|p| p.list) {
+									focus_author_row(&mut app.ui, list, 0);
+								}
 							});
 						}
 					}}/>
@@ -3511,50 +3643,112 @@ fn sync_author_popover(app: &mut Tern, id: u64) {
 						});
 					}}>{tr!("git.graph.clear_filter")}</button>
 			</div>
-			<div class="kg-af-list">
-				if rows.is_empty() {
-					<div class="kg-af-empty">{tr!("git.graph.no_matching_authors")}</div>
-				} else {
-					for (entry, label, on) in rows, key = entry.key.clone() {
-						<div class="kg-af-row" class:on={on}
-							role="menuitemcheckbox" aria-checked={on.to_string()}
-							on:click={move |doc: &mut Document, ev: &mut Event| {
+			if row_count == 0 {
+				<div class="kg-af-empty">{tr!("git.graph.no_matching_authors")}</div>
+			} else {
+				<VirtualList ref={&mut list} class="kg-af-list" role="menu"
+					style:height={Length::Px(list_h)}
+					selection={ItemSelection::Widget}
+					rows={authors.iter().enumerate().map(|(i, a)| {
+						let on = selected.contains(&a.key);
+						let has_img = !a.email.is_empty() && images.borrow().contains_key(&a.email);
+						(i as u64, stencil_hash::hash((&a.key, &a.name, &a.email, a.count, on, has_img)))
+					})}
+					estimate={|_, _| AF_ROW_H}
+					on:scroll={move |doc: &mut Document, _| {
+						crate::view::defer_tracked(doc, move |app| {
+							request_author_popover_avatars(app, id);
+						});
+					}}>
+					|index, _key| <button class="kg-af-row"
+						class:on={row_selected.contains(&row_authors[index].key)}
+						role="menuitemcheckbox"
+						aria-checked={row_selected.contains(&row_authors[index].key).to_string()}
+						data-idx={index.to_string()}
+						on:click={move |doc: &mut Document, ev: &mut Event| {
+							ev.stop();
+							crate::view::defer(doc, move |app| {
+								let Some(key) = graph(&app.stage, id)
+									.and_then(|g| g.author_pop.as_ref())
+									.and_then(|p| p.authors.get(index))
+									.map(|a| a.key.clone())
+								else {
+									return;
+								};
+								super::with_repo(app, id, |repo, _| repo.toggle_author_filter(&key));
+								app.render();
+							});
+						}}
+						on:keydown={move |doc: &mut Document, ev: &mut Event| {
+							let next = match ev.key {
+								Some(Key::Down) => (index + 1 < row_count).then_some(index + 1),
+								Some(Key::Up) if index == 0 => {
+									ev.prevent();
+									ev.stop();
+									crate::view::defer(doc, move |app| {
+										if let Some(inp) = graph(&app.stage, id).and_then(|g| g.author_pop.as_ref()).map(|p| p.input)
+											&& app.ui.contains(inp)
+										{
+											stencil_kit::focus::focus(&mut app.ui, inp);
+										}
+									});
+									return;
+								},
+								Some(Key::Up) => Some(index - 1),
+								Some(Key::Home) => Some(0),
+								Some(Key::End) => row_count.checked_sub(1),
+								_ => None,
+							};
+							if let Some(next) = next {
+								ev.prevent();
 								ev.stop();
-								let key = entry.key.clone();
 								crate::view::defer(doc, move |app| {
-									super::with_repo(app, id, |repo, _| repo.toggle_author_filter(&key));
-									app.render();
+									if let Some(list) = graph(&app.stage, id).and_then(|g| g.author_pop.as_ref()).map(|p| p.list) {
+										focus_author_row(&mut app.ui, list, next);
+									}
 								});
-							}}>
-							<span class="kg-af-chk">
-								if on {
-									<i:check/>
-								}
-							</span>
-							<AuthorAvatar name={entry.name.clone()} email={entry.email.clone()}
-								class="sm" images={images.clone()}/>
-							<span class="kg-af-who">
-								<span class="nm">{label}</span>
-								if !entry.email.is_empty() {
-									<span class="em">{entry.email.clone()}</span>
-								}
-							</span>
-							<span class="kg-af-cnt">{entry.count}</span>
-						</div>
-					}
-				}
-			</div>
+							}
+						}}>
+						<span class="kg-af-chk">
+							if row_selected.contains(&row_authors[index].key) {
+								<i:check/>
+							}
+						</span>
+						<AuthorAvatar name={row_authors[index].name.clone()} email={row_authors[index].email.clone()}
+							class="sm" images={Rc::clone(&row_images)}/>
+						<span class="kg-af-who">
+							<span class="nm">{if row_authors[index].name.is_empty() { row_authors[index].email.clone() } else { row_authors[index].name.clone() }}</span>
+							if !row_authors[index].email.is_empty() {
+								<span class="em">{row_authors[index].email.clone()}</span>
+							}
+						</span>
+						<span class="kg-af-cnt">{row_authors[index].count}</span>
+					</button>
+				</VirtualList>
+			}
 		</layer>
 	);
 	let count_changed = pop.row_count.is_some_and(|prev| prev != row_count);
+	let list_node = list.unwrap_or_default();
 	if let Some(p) = graph_mut(&mut app.stage, id).and_then(|g| g.author_pop.as_mut()) {
 		p.input = input;
+		p.list = list_node;
+		p.authors = authors;
 		p.row_count = Some(row_count);
 	}
 	if count_changed {
 		let anchor = pop.anchor;
 		app.ui.after_layout(layer, move |doc| {
 			place_author_popover(doc, layer, anchor);
+			crate::view::defer_tracked(doc, move |app| {
+				request_author_popover_avatars(app, id);
+			});
+		});
+	} else if row_count > 0 {
+		app.ui.after_layout(layer, move |doc| {
+			crate::view::defer_tracked(doc, move |app| {
+				request_author_popover_avatars(app, id);
+			});
 		});
 	}
 }

@@ -23510,8 +23510,17 @@ en = "Reset column order"
 [git.graph.git_preferences]
 en = "Git preferences…"
 
-[git.graph.loading_changes]
-en = "Loading commit change statistics"
+[git.graph.branch_tag_desc]
+en = "Branches, tags and worktree badges beside each commit"
+
+[git.graph.graph_desc]
+en = "Branch lane topology and commit nodes"
+
+[git.graph.commit_message_desc]
+en = "Subject line of each commit"
+
+[git.graph.changes_desc]
+en = "Opt-in file count and diffstat meter per commit"
 
 [git.graph.changes_summary]
 en = "{files} files changed, +{additions} / -{deletions}"

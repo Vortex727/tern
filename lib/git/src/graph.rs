@@ -965,7 +965,13 @@ mod tests {
 	fn column_order_visibility_persistence_and_resize_redistribution() {
 		let defaults = crate::settings::GitSettings::default();
 		assert_eq!(defaults.graph_columns_order, DEFAULT_COLUMN_ORDER);
-		assert_eq!(defaults.graph_columns_visible, None);
+		assert_eq!(defaults.graph_columns_visible, [
+			GraphColumn::Ref,
+			GraphColumn::Graph,
+			GraphColumn::Message,
+			GraphColumn::Datetime,
+			GraphColumn::Sha,
+		]);
 		assert_eq!(defaults.visible_columns(), [
 			GraphColumn::Ref,
 			GraphColumn::Graph,
@@ -1002,7 +1008,7 @@ mod tests {
 		let mut settings = defaults;
 		settings.graph_columns_order = moved;
 		settings.set_column_visible(GraphColumn::Author, true);
-		assert!(settings.show_commit_author);
+		assert!(settings.column_visible(GraphColumn::Author));
 		let json = serde_json::to_string(&settings).unwrap();
 		let back: crate::settings::GitSettings = serde_json::from_str(&json).unwrap();
 		assert_eq!(back, settings);

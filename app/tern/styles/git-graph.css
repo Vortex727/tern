@@ -313,15 +313,6 @@
 			height: 12px;
 		}
 	}
-	.kg-h-spin {
-		width: 11px;
-		height: 11px;
-		flex: none;
-		border-radius: 50%;
-		border: 1.5px solid var(--l3);
-		border-top-color: var(--t2);
-		animation: kgSpin 0.8s linear infinite;
-	}
 	.kg.col-dragging,
 	.kg.col-dragging * {
 		cursor: grabbing;
@@ -533,6 +524,12 @@
 		.kg-c.kg-msg {
 			gap: 8px;
 		}
+		.kg-c.kg-wip-body {
+			flex: 1 1 auto;
+			min-width: 0;
+			gap: 8px;
+			padding: 0 10px;
+		}
 		.kg-subj {
 			flex: 0 1 auto;
 			min-width: 0;
@@ -626,6 +623,7 @@
 		height: 4px;
 		border-radius: 2px;
 		background: var(--fill-2);
+		animation: kgPulse 1.6s ease-in-out infinite;
 	}
 	.kg-c {
 		&.kg-date {
@@ -1197,11 +1195,9 @@
 		flex: none;
 	}
 	.kg-af-list {
+		position: relative;
 		max-height: 248px;
 		overflow-y: auto;
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
 	}
 	.kg-af-empty {
 		padding: 14px 8px;
@@ -1210,16 +1206,25 @@
 		color: var(--t3);
 	}
 	.kg-af-row {
+		width: 100%;
+		height: 38px;
 		display: flex;
 		align-items: center;
 		gap: 7px;
-		min-height: 28px;
 		padding: 3px 6px;
+		border: none;
 		border-radius: 6px;
+		background: transparent;
+		text-align: left;
 		cursor: pointer;
 		user-select: none;
 		&:hover {
 			background: var(--fill-2);
+		}
+		&:focus-visible {
+			background: var(--fill-2);
+			outline: 1.5px solid var(--accent);
+			outline-offset: -1.5px;
 		}
 		&.on {
 			background: var(--fill-3);
