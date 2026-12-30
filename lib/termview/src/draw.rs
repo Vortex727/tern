@@ -134,6 +134,8 @@ impl Grid {
 		let preedit = ui.node(self.typing.input).input().preedit().cloned();
 		let recomposed = preedit != self.typing.preedit;
 		self.typing.preedit = preedit;
+		let cell = term.screen().cell_size();
+		let layers = term.screen_mut().layers();
 		let screen = term.screen();
 		self.typing.predict.cull(screen, ui.now);
 		// A held synchronized update draws the frame it began on.
@@ -177,16 +179,22 @@ impl Grid {
 		// are kept (moved along as the view scrolls), not read again; echo
 		// guesses drawn over the live screen are no part of its state.
 		let stamped = offset != 0 || !self.typing.predict.pending();
-		let mut tops = Vec::with_capacity(n);
-		let mut bars = Vec::new();
+		let Some(mut cells) = ui.painted_mut::<Cells>(self.drawn.rows_el) else {
+			return;
+		};
+		let mut tops = cells.frame.take_scratch_tops();
+		tops.clear();
+		tops.reserve(n);
+		let mut bars = cells.frame.take_scratch_bars();
+		bars.clear();
 		// Styled and shaped bars: (top, runs, a shaped bar's plates).
-		let mut styled = Vec::new();
-		let mut carry = Vec::new();
-		let mut carried: Vec<(i64, u16)> = Vec::new();
+		let mut styled = cells.frame.take_scratch_styled();
+		styled.clear();
+		let mut carry = cells.frame.take_scratch_carry();
+		carry.clear();
+		let mut carried = cells.frame.take_scratch_carried();
+		carried.clear();
 		let mut changed = {
-			let Some(mut cells) = ui.painted_mut::<Cells>(self.drawn.rows_el) else {
-				return;
-			};
 			let frame = &mut cells.frame;
 			let mut changed = frame.rows.len() != n || frame.clip_h != Some(px(self.view.view_h));
 			if !has_hidden && stamped {
@@ -255,6 +263,7 @@ impl Grid {
 					push_carry(range, px(self.view.layout.y(range) - self.view.scroll));
 				}
 			}
+			let mut scratch_runs = frame.take_scratch_runs();
 			if has_hidden {
 				for (&range, row) in self.drawn.ranges.iter().zip(&mut frame.rows) {
 					let top = px(self.view.layout.y(range) - self.view.scroll);
@@ -277,6 +286,15 @@ impl Grid {
 					changed |= if !shown {
 						push_carry(range, top);
 						row.clear()
+					} else if stamped && bar.is_none() {
+						row.set_from_into(
+							Source {
+								stamp: drawn.row_stamp_at_range(range),
+								abs:   drawn.abs_row_at_range(range),
+							},
+							&mut scratch_runs,
+							|out| drawn.runs_at_range_into(range, out),
+						)
 					} else if stamped {
 						row.set_from(
 							Source {
@@ -313,6 +331,12 @@ impl Grid {
 					changed |= if !shown {
 						push_carry(range, top);
 						row.clear()
+					} else if stamped && bar.is_none() {
+						row.set_from_into(
+							Source { stamp: drawn.row_stamp(v), abs: drawn.abs_row(v) },
+							&mut scratch_runs,
+							|out| drawn.runs_into(v, out),
+						)
 					} else if stamped {
 						row.set_from(Source { stamp: drawn.row_stamp(v), abs: drawn.abs_row(v) }, runs)
 					} else {
@@ -321,25 +345,28 @@ impl Grid {
 					push_bar(range, bar, &mut styled, &mut bars);
 				}
 			}
-			for (range, top, runs) in carry {
+			frame.put_scratch_runs(scratch_runs);
+			for (range, top, runs) in &mut carry {
 				if let Ok(slot) = u16::try_from(n + styled.len()) {
-					carried.push((range, slot));
+					carried.push((*range, slot));
 				}
-				styled.push((top, runs, None));
+				styled.push((*top, std::mem::take(runs), None));
 			}
+			carry.clear();
 			// Styled and shaped bars paint as rows of their own after the grid's.
 			frame.rows.resize_with(n + styled.len(), Row::default);
-			for ((top, runs, plates), row) in styled.into_iter().zip(&mut frame.rows[n..]) {
-				changed |= match plates {
+			for ((top, runs, plates), row) in styled.iter_mut().zip(&mut frame.rows[n..]) {
+				let runs = std::mem::take(runs);
+				changed |= match plates.take() {
 					Some(plates) => row.set_shaped(runs, plates),
 					None => row.set(runs),
 				};
-				tops.push(top);
+				tops.push(*top);
 			}
+			styled.clear();
+			frame.put_scratch_styled(styled);
+			frame.put_scratch_carry(carry);
 			changed
-		};
-		let Some(mut cells) = ui.painted_mut::<Cells>(self.drawn.rows_el) else {
-			return;
 		};
 		let frame = &mut cells.frame;
 		// Rows the cursor shows on: whole, in the viewport.
@@ -396,24 +423,27 @@ impl Grid {
 			(c.row, c.end, c.caret)
 		});
 		changed |= frame.tops != tops;
-		drop(cells);
-		let cell = term.screen().cell_size();
-		let layers = term.screen_mut().layers();
-		let pictures = self
-			.drawn
-			.uploads
-			.pictures(ui, self.root, &layers, cell, m, &tops);
-		let screen = term.screen();
-		let drawn = screen.shown();
-		let Some(mut cells) = ui.painted_mut::<Cells>(self.drawn.rows_el) else {
-			return;
+		let need_pictures = !layers.is_empty() || !frame.pictures.is_empty();
+		let mut cells = if need_pictures {
+			drop(cells);
+			let pictures = self
+				.drawn
+				.uploads
+				.pictures(ui, self.root, &layers, cell, m, &tops);
+			let Some(mut cells) = ui.painted_mut::<Cells>(self.drawn.rows_el) else {
+				return;
+			};
+			if cells.frame.pictures != pictures {
+				cells.frame.pictures = pictures;
+				changed = true;
+			}
+			cells
+		} else {
+			cells
 		};
 		let Cells { frame, text, .. } = &mut *cells;
-		frame.tops = tops;
-		if frame.pictures != pictures {
-			frame.pictures = pictures;
-			changed = true;
-		}
+		std::mem::swap(&mut frame.tops, &mut tops);
+		frame.put_scratch_tops(tops);
 		text.note(n, cursor, changed);
 		// What the program asks for (shells' integration: a bar at every
 		// prompt) against the host's pick.
@@ -428,34 +458,33 @@ impl Grid {
 		// The multiple-cursors protocol's extra cursors (an editor's
 		// multicursor) on the viewport rows they fall on, each in its own
 		// shape or, for shape 29, the cursor's.
-		let extras = screen
-			.extra_cursors()
-			.into_iter()
-			.filter_map(|c| {
-				let row = if has_hidden {
-					self.slot_of(i64::from(c.row))?
-				} else {
-					let row = u16::try_from(i64::from(c.row) + offset).ok()?;
-					(usize::from(row) < n).then_some(row)?
-				};
-				let shape = match c.shape {
-					1 => self.options.cursor.shape_for(Some(CaretShape::Block), own),
-					2 => self.options.cursor.shape_for(Some(CaretShape::Bar), own),
-					3 => self
-						.options
-						.cursor
-						.shape_for(Some(CaretShape::Underline), own),
-					_ => own,
-				};
-				Some((row, c.col, shape))
-			})
-			.collect::<Vec<_>>();
+		let mut extras = frame.take_scratch_extras();
+		extras.clear();
+		extras.extend(screen.extra_cursors().into_iter().filter_map(|c| {
+			let row = if has_hidden {
+				self.slot_of(i64::from(c.row))?
+			} else {
+				let row = u16::try_from(i64::from(c.row) + offset).ok()?;
+				(usize::from(row) < n).then_some(row)?
+			};
+			let shape = match c.shape {
+				1 => self.options.cursor.shape_for(Some(CaretShape::Block), own),
+				2 => self.options.cursor.shape_for(Some(CaretShape::Bar), own),
+				3 => self
+					.options
+					.cursor
+					.shape_for(Some(CaretShape::Underline), own),
+				_ => own,
+			};
+			Some((row, c.col, shape))
+		}));
 		let colors = screen.extra_cursor_colors();
 		if frame.extra_cursors != extras || frame.extra_colors != colors {
-			frame.extra_cursors = extras;
+			std::mem::swap(&mut frame.extra_cursors, &mut extras);
 			frame.extra_colors = colors;
 			changed = true;
 		}
+		frame.put_scratch_extras(extras);
 		self.drawn.blinking = frame
 			.rows
 			.iter()
@@ -644,7 +673,13 @@ impl Grid {
 		});
 		let rehit = ui
 			.painted_mut::<Cells>(self.drawn.rows_el)
-			.is_some_and(|mut cells| std::mem::replace(&mut cells.frame.hit, shown) != shown);
+			.is_some_and(|mut cells| {
+				bars.clear();
+				cells.frame.put_scratch_bars(bars);
+				carried.clear();
+				cells.frame.put_scratch_carried(carried);
+				std::mem::replace(&mut cells.frame.hit, shown) != shown
+			});
 		if rehit {
 			self.repaint(ui);
 		}
@@ -959,5 +994,76 @@ impl Grid {
 		if was > 0.0 || next.is_some() {
 			self.draw(ui, term);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	struct Silent;
+
+	impl stencil_term::Link for Silent {
+		fn write(&mut self, _bytes: &[u8]) {}
+
+		fn resize(&mut self, _cols: u16, _rows: u16, _width: u16, _height: u16) {}
+
+		fn paste(&mut self, _text: &str, _flavors: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			None
+		}
+
+		fn clear(&mut self) {}
+	}
+
+	#[test]
+	fn draw_reuses_tops_scratch_buffers_across_steady_frames() {
+		<stencil_effects::Effects as stencil_ui::Plugin>::register();
+		<stencil_kit::Kit as stencil_ui::Plugin>::register();
+		let mut doc = Document::new();
+		doc.add_compiled(&SHEET);
+		doc.set_viewport(640.0, 408.0, 1.0);
+		let body = doc.body();
+		let mut grid = Grid::mount(&mut doc, body);
+		doc.set_style(grid.root(), "--tv-px:0px;--tv-py:0px;width:640px;height:408px");
+		grid.adopt_cell(&mut doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
+		let inbox = stencil_term::Inbox::new();
+		let mut term = Terminal::remote(stencil_term::Screen::new(80, 24), Silent, &inbox);
+
+		inbox.push(b"frame 1\r\n");
+		term.pump();
+		grid.draw(&mut doc, &mut term);
+		let ptr_a = doc
+			.painted::<Cells>(grid.drawn.rows_el)
+			.expect("cells")
+			.frame
+			.tops
+			.as_ptr();
+
+		inbox.push(b"frame 2\r\n");
+		term.pump();
+		grid.draw(&mut doc, &mut term);
+		let ptr_b = doc
+			.painted::<Cells>(grid.drawn.rows_el)
+			.expect("cells")
+			.frame
+			.tops
+			.as_ptr();
+
+		// Third draw ping-pongs back to the first allocation instead of
+		// allocating a third `Vec<f32>`.
+		inbox.push(b"frame 3\r\n");
+		term.pump();
+		grid.draw(&mut doc, &mut term);
+		let ptr_c = doc
+			.painted::<Cells>(grid.drawn.rows_el)
+			.expect("cells")
+			.frame
+			.tops
+			.as_ptr();
+
+		assert_eq!(ptr_c, ptr_a);
+		assert_ne!(ptr_b, ptr_a);
 	}
 }

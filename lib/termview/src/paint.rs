@@ -106,6 +106,9 @@ pub struct Frame {
 	inks:              Inks,
 	/// The bold, italic and bold-italic families as last painted.
 	faces:             Faces,
+	/// Cached printable ASCII monospace tables per style slot (regular, bold,
+	/// italic, bold-italic), invalidated with faces, metrics, and scale.
+	ascii:             AsciiCache,
 	/// The [`text::FontSystem::cascade_generation`] as last painted.
 	cascade:           u64,
 	/// Buffers a paint fills, kept so steady paints allocate nothing.
@@ -298,11 +301,548 @@ impl Faces {
 #[derive(Default)]
 struct Scratch {
 	/// The looks of the row being drawn, one per run.
-	looks:  Vec<Look>,
+	looks:   Vec<Look>,
 	/// Where each cell of the run being shaped starts in its text.
-	starts: Vec<usize>,
+	starts:  Vec<usize>,
+	/// Flat scratch buffer for direct ASCII glyph emission during paint,
+	/// avoiding a per-run `Vec<gfx::GlyphInstance>` allocation.
+	glyphs:  Vec<gfx::GlyphInstance>,
 	/// The glyphs of a cell under a covering extra cursor.
-	under:  Vec<gfx::GlyphInstance>,
+	under:   Vec<gfx::GlyphInstance>,
+	/// Reusable run buffer for [`crate::Grid::draw`] when filling rows via
+	/// [`Row::set_from_into`].
+	runs:    Vec<Run>,
+	/// Reusable row-top buffer for [`crate::Grid::draw`].
+	tops:    Vec<f32>,
+	/// Reusable extra-cursor buffer for [`crate::Grid::draw`].
+	extras:  Vec<(u16, u16, CaretShape)>,
+	/// Reusable native prompt-bar buffer for [`crate::Grid::draw`].
+	bars:    Vec<(f32, stencil_term::RowBar)>,
+	/// Reusable styled/shaped prompt-bar buffer for [`crate::Grid::draw`].
+	styled:  Vec<(f32, Vec<Run>, Option<Plates>)>,
+	/// Reusable tall-multicell carry buffer for [`crate::Grid::draw`].
+	carry:   Vec<(i64, f32, Vec<Run>)>,
+	/// Reusable carried-slot mapping for [`crate::Grid::draw`].
+	carried: Vec<(i64, u16)>,
+}
+
+/// First printable ASCII byte covered by [`AsciiTable`].
+const ASCII_START: u8 = 0x20;
+/// Last printable ASCII byte covered by [`AsciiTable`].
+const ASCII_END: u8 = 0x7e;
+/// Number of printable ASCII characters (`0x20..=0x7E`).
+const ASCII_COUNT: usize = (ASCII_END - ASCII_START + 1) as usize;
+
+/// Cached shaping data for one printable ASCII character in an [`AsciiTable`].
+#[derive(Clone, Copy, Debug)]
+struct AsciiGlyph {
+	/// Glyph id in [`AsciiTable::font`].
+	glyph:    u16,
+	/// Precomputed atlas key bits for `(sized, glyph, bin = 0, Antialiased)`.
+	base_key: u64,
+	/// Vertical offset from the line baseline (CSS px, y down).
+	y_offset: f32,
+	/// Whether the glyph has ink (`fonts.ink(font, glyph).is_some()`).
+	/// Blank glyphs (such as space) emit no [`gfx::GlyphInstance`].
+	has_ink:  bool,
+}
+
+/// Per-face lookup table for direct printable ASCII monospace glyph emission,
+/// bypassing `text::layout`, `Paragraph`, `fit`, and `pin` when a run is pure
+/// printable ASCII with no active ligatures or cell-overflow shrinking.
+struct AsciiTable {
+	/// Interned font instance id from `FontSystem`.
+	font:       u32,
+	/// Font size (CSS px).
+	size:       f32,
+	/// Raster scale the precomputed [`AsciiGlyph::base_key`] entries were
+	/// interned for.
+	scale:      f32,
+	/// Whether [`Self::font`] is an intrinsic color face (whose atlas mask
+	/// overrides to [`GlyphMask::Antialiased`]).
+	is_color:   bool,
+	/// Line baseline from the row's top (CSS px).
+	baseline:   f32,
+	/// Cached entries for `0x20..=0x7E` (`None` if missing, fallback, or
+	/// overflowing one cell's ink room).
+	glyphs:     [Option<AsciiGlyph>; ASCII_COUNT],
+	/// Bit `b` is set iff byte `b` is allowed on the direct ASCII fast path
+	/// (present in `glyphs` and safe with respect to active ligatures).
+	fast_mask:  u128,
+	/// True when every cached glyph has `y_offset == 0.0`.
+	all_y_zero: bool,
+}
+
+impl AsciiTable {
+	/// Whether every byte of `bytes` is allowed on the direct ASCII fast path
+	/// for this table.
+	fn supports(&self, bytes: &[u8]) -> bool {
+		bytes
+			.iter()
+			.all(|&b| b < 128 && (self.fast_mask & (1u128 << b)) != 0)
+	}
+
+	/// Builds an [`AsciiTable`] for `style` at cell metrics `m`, ink
+	/// `tolerance`, and raster `scale`, or returns `None` when the style/face
+	/// cannot use the direct ASCII fast path (e.g. `text-transform`,
+	/// `small-caps`, active ligatures, or no primary ASCII face).
+	fn build(
+		fonts: &mut text::FontSystem,
+		style: &TextStyle,
+		m: Metrics,
+		tolerance: f32,
+		scale: f32,
+	) -> Option<Self> {
+		if style.size <= 0.0
+			|| !style.size.is_finite()
+			|| style.transform != text::TextTransform::None
+			|| style.small_caps
+			|| style.word_spacing != 0.0
+			|| style.letter_spacing != 0.0
+			|| style.ligatures.bits() & 0x0f != 0
+		{
+			return None;
+		}
+		let para_style = ParagraphStyle {
+			white_space: WhiteSpace::Pre,
+			direction: text::Direction::LtrOverride,
+			..ParagraphStyle::default()
+		};
+		// Lay out every printable ASCII character on its own isolated line so
+		// there are no neighbor interactions, ligatures, or kerning pairs.
+		let mut probe = String::with_capacity(ASCII_COUNT * 2 - 1);
+		for b in ASCII_START..=ASCII_END {
+			if b > ASCII_START {
+				probe.push('\n');
+			}
+			probe.push(char::from(b));
+		}
+		let item = InlineItem::Text { text: probe, style: style.clone(), span: 0 };
+		let laid = text::layout(fonts, &[item], None, &para_style);
+		if laid.lines.len() != ASCII_COUNT {
+			return None;
+		}
+		let ref_line = &laid.lines[usize::from(b'0' - ASCII_START)];
+		if ref_line.runs.len() != 1 || ref_line.runs[0].glyphs.len() != 1 {
+			return None;
+		}
+		let ref_run = &ref_line.runs[0];
+		if ref_run.glyphs[0].glyph == 0 || ref_run.baseline_shift != 0.0 {
+			return None;
+		}
+		let primary_font = ref_run.font;
+		let primary_size = ref_run.size;
+		// Read the exact 1-line baseline at `y == 0` with zero float
+		// subtraction drift from multi-line `y` accumulation.
+		let baseline = if laid.lines[0].runs.len() == 1
+			&& laid.lines[0].runs[0].font == primary_font
+			&& laid.lines[0].runs[0].size.to_bits() == primary_size.to_bits()
+			&& laid.lines[0].runs[0].baseline_shift == 0.0
+		{
+			laid.lines[0].baseline
+		} else {
+			let one = InlineItem::Text { text: "0".to_owned(), style: style.clone(), span: 0 };
+			let single = text::layout(fonts, &[one], None, &para_style);
+			single.lines.first()?.baseline
+		};
+
+		// Intern the sized font once at `scale` and probe whether the primary
+		// face is a color font so direct ASCII placement never touches
+		// `FontSystem::run_glyphs` on steady paints.
+		let probe_rg = fonts.run_glyphs(
+			primary_font,
+			primary_size * scale,
+			GlyphMask::Aliased,
+			text::TextSnap::Pixel,
+		);
+		let (probe_key, _) = probe_rg.key_for(ref_run.glyphs[0].glyph, 0.0);
+		let sized = probe_key.sized();
+		let is_color = probe_key.mask() == GlyphMask::Antialiased;
+
+		let max_ink = m.room() + tolerance;
+		let mut glyphs = [None; ASCII_COUNT];
+		let mut supported = 0u128;
+		let mut all_y_zero = true;
+		for (idx, line) in laid.lines.iter().enumerate() {
+			if line.runs.len() != 1 {
+				continue;
+			}
+			let grun = &line.runs[0];
+			if grun.font != primary_font
+				|| grun.size.to_bits() != primary_size.to_bits()
+				|| grun.baseline_shift != 0.0
+				|| grun.glyphs.len() != 1
+			{
+				continue;
+			}
+			let g = &grun.glyphs[0];
+			if g.glyph == 0 {
+				continue;
+			}
+			let ink_box = fonts.ink(primary_font, g.glyph);
+			let ink_right = ink_box.map_or(0.0, |b| (b.x + b.w) * primary_size);
+			if ink_right > max_ink {
+				continue;
+			}
+			let base_key = text::GlyphKey::new(sized, g.glyph, 0, GlyphMask::Antialiased).0;
+			glyphs[idx] = Some(AsciiGlyph {
+				glyph: g.glyph,
+				base_key,
+				y_offset: g.y,
+				has_ink: ink_box.is_some(),
+			});
+			supported |= 1u128 << (idx + usize::from(ASCII_START));
+			all_y_zero &= g.y == 0.0;
+		}
+		if supported == 0 {
+			return None;
+		}
+		let gsub_safe = fonts.ascii_gsub_safe(primary_font, style);
+		let fast_mask = supported & gsub_safe;
+		if fast_mask == 0 {
+			return None;
+		}
+		Some(Self {
+			font: primary_font,
+			size: primary_size,
+			scale,
+			is_color,
+			baseline,
+			glyphs,
+			fast_mask,
+			all_y_zero,
+		})
+	}
+}
+
+/// Cache key for [`AsciiCache`]: cell metrics plus raster and device scale.
+/// Font family, feature, and cascade changes clear [`AsciiCache`] in
+/// [`Frame::sync_faces`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AsciiKey {
+	font_px:   u16,
+	w_bits:    u32,
+	h_bits:    u32,
+	adv_bits:  u32,
+	scale:     u32,
+	dev_scale: u32,
+}
+
+/// One cached style slot in [`AsciiCache`].
+#[derive(Default)]
+enum AsciiSlot {
+	#[default]
+	Unbuilt,
+	Ineligible,
+	Ready(Box<AsciiTable>),
+}
+
+/// Cached [`AsciiTable`]s for the four grid style slots (regular, bold,
+/// italic, bold-italic), lazily built on first use per face/metrics state.
+#[derive(Default)]
+struct AsciiCache {
+	key:   Option<AsciiKey>,
+	slots: [AsciiSlot; 4],
+}
+
+impl AsciiCache {
+	/// Drops all cached tables.
+	fn clear(&mut self) {
+		self.key = None;
+		self.slots = [const { AsciiSlot::Unbuilt }; 4];
+	}
+
+	/// Updates the cache key; returns `true` when it changed and tables were
+	/// invalidated.
+	fn sync(&mut self, key: AsciiKey) -> bool {
+		if self.key == Some(key) {
+			return false;
+		}
+		self.key = Some(key);
+		self.slots = [const { AsciiSlot::Unbuilt }; 4];
+		true
+	}
+
+	/// Returns the cached table for style `slot` (`0..4`), if already built
+	/// and eligible.
+	fn slot(&self, slot: u8) -> Option<&AsciiTable> {
+		match self.slots.get(usize::from(slot))? {
+			AsciiSlot::Ready(table) => Some(table),
+			AsciiSlot::Unbuilt | AsciiSlot::Ineligible => None,
+		}
+	}
+
+	/// Returns the cached table for style `slot` (`0..4`), building it once
+	/// via `style` if not yet computed.
+	fn get_or_build(
+		&mut self,
+		slot: u8,
+		fonts: &mut text::FontSystem,
+		m: Metrics,
+		tolerance: f32,
+		scale: f32,
+		style: impl FnOnce() -> TextStyle,
+	) -> Option<&AsciiTable> {
+		let entry = self.slots.get_mut(usize::from(slot))?;
+		if matches!(entry, AsciiSlot::Unbuilt) {
+			*entry = AsciiTable::build(fonts, &style(), m, tolerance, scale)
+				.map_or(AsciiSlot::Ineligible, |t| AsciiSlot::Ready(Box::new(t)));
+		}
+		match entry {
+			AsciiSlot::Ready(table) => Some(table),
+			AsciiSlot::Unbuilt | AsciiSlot::Ineligible => None,
+		}
+	}
+}
+
+/// Maps drawn `(BOLD, ITALIC)` attributes to an [`AsciiCache`] slot (`0..4`).
+const fn ascii_slot(attrs: Attrs) -> u8 {
+	(attrs.contains(Attrs::BOLD) as u8) | ((attrs.contains(Attrs::ITALIC) as u8) << 1)
+}
+
+/// A pure printable ASCII run rendered directly through [`AsciiTable`] into a
+/// flat scratch buffer, bypassing `Paragraph`, `shifts`, `sizes`, `fit`, `pin`,
+/// and per-run glyph allocations.
+#[derive(Clone, Copy)]
+struct AsciiRun {
+	/// Starting column on the grid.
+	col:      u16,
+	/// Number of columns covered.
+	cols:     u16,
+	/// Style slot (`0..4`) into [`Frame::ascii`].
+	slot:     u8,
+	/// Interned font instance id.
+	font:     u32,
+	/// Font size (CSS px).
+	size:     f32,
+	/// Line baseline from the row's top (CSS px).
+	baseline: f32,
+	/// Cell pitch (`m.w`).
+	pitch:    f32,
+	/// Horizontal inset inside each cell (`(m.w - m.advance) * 0.5`).
+	inset:    f32,
+}
+
+impl AsciiRun {
+	const fn new(col: u16, cols: u16, slot: u8, table: &AsciiTable, m: Metrics) -> Self {
+		Self {
+			col,
+			cols,
+			slot,
+			font: table.font,
+			size: table.size,
+			baseline: table.baseline,
+			pitch: m.w,
+			inset: (m.w - m.advance) * 0.5,
+		}
+	}
+
+	fn left(&self, ox: f32, m: Metrics) -> f32 {
+		ox + f32::from(self.col) * m.w
+	}
+
+	const fn reaches(&self, col: u16) -> bool {
+		col >= self.col && col <= self.col + self.cols
+	}
+
+	fn place_into(
+		&self,
+		fonts: &mut text::FontSystem,
+		text: &str,
+		table: &AsciiTable,
+		(left, baseline): (f32, f32),
+		mask: GlyphMask,
+		snapping: text::TextSnap,
+		scale: f32,
+		out: &mut Vec<gfx::GlyphInstance>,
+	) {
+		out.clear();
+		out.reserve(text.len());
+		let start_x = left + self.inset;
+		let pitch = self.pitch;
+		let snapped_base = (baseline * scale).round() / scale;
+		let all_y_zero = table.all_y_zero;
+		if table.scale.to_bits() == scale.to_bits() {
+			let effective_mask = if table.is_color {
+				GlyphMask::Antialiased
+			} else {
+				mask
+			};
+			let mask_bits = text::GlyphKey::new(0, 0, 0, effective_mask).0;
+			if snapping == text::TextSnap::Pixel {
+				for (i, &b) in text.as_bytes().iter().enumerate() {
+					let Some(ag) = b
+						.checked_sub(ASCII_START)
+						.and_then(|k| table.glyphs.get(usize::from(k)).copied())
+						.flatten()
+					else {
+						continue;
+					};
+					if !ag.has_ink {
+						continue;
+					}
+					let x = start_x + f32::from(i as u16) * pitch;
+					let pen = (x * scale).round();
+					let y = if all_y_zero {
+						snapped_base
+					} else {
+						((baseline + ag.y_offset) * scale).round() / scale
+					};
+					out.push(gfx::GlyphInstance {
+						key: gfx::GlyphKey(ag.base_key | mask_bits),
+						x: pen / scale,
+						y,
+					});
+				}
+			} else {
+				for (i, &b) in text.as_bytes().iter().enumerate() {
+					let Some(ag) = b
+						.checked_sub(ASCII_START)
+						.and_then(|k| table.glyphs.get(usize::from(k)).copied())
+						.flatten()
+					else {
+						continue;
+					};
+					if !ag.has_ink {
+						continue;
+					}
+					let x = start_x + f32::from(i as u16) * pitch;
+					let dx = x * scale;
+					let mut origin = dx.floor();
+					#[expect(
+						clippy::cast_possible_truncation,
+						clippy::cast_sign_loss,
+						reason = "fractional bin in 0..=4"
+					)]
+					let mut bin = ((dx - origin) * 4.0).round() as u8;
+					if bin >= 4 {
+						bin = 0;
+						origin += 1.0;
+					}
+					let y = if all_y_zero {
+						snapped_base
+					} else {
+						((baseline + ag.y_offset) * scale).round() / scale
+					};
+					out.push(gfx::GlyphInstance {
+						key: gfx::GlyphKey(ag.base_key | mask_bits | u64::from(bin)),
+						x: origin / scale,
+						y,
+					});
+				}
+			}
+		} else {
+			let run_glyphs = fonts.run_glyphs(self.font, self.size * scale, mask, snapping);
+			for (i, &b) in text.as_bytes().iter().enumerate() {
+				let Some(ag) = b
+					.checked_sub(ASCII_START)
+					.and_then(|k| table.glyphs.get(usize::from(k)).copied())
+					.flatten()
+				else {
+					continue;
+				};
+				if !ag.has_ink {
+					continue;
+				}
+				let x = start_x + f32::from(i as u16) * pitch;
+				let (key, pen) = run_glyphs.key_for(ag.glyph, x * scale);
+				let y = if all_y_zero {
+					snapped_base
+				} else {
+					((baseline + ag.y_offset) * scale).round() / scale
+				};
+				out.push(gfx::GlyphInstance { key: gfx::GlyphKey(key.0), x: pen / scale, y });
+			}
+		}
+	}
+}
+
+/// Cached shaping for one [`Run`]: either the direct printable ASCII monospace
+/// fast path ([`AsciiRun`]) or full `HarfRust` paragraph shaping ([`Shaped`]).
+enum ShapedRun {
+	Ascii(AsciiRun),
+	Full(Box<Shaped>),
+}
+
+impl ShapedRun {
+	fn left(&self, ox: f32, m: Metrics) -> f32 {
+		match self {
+			Self::Ascii(a) => a.left(ox, m),
+			Self::Full(s) => s.left(ox, m),
+		}
+	}
+
+	fn reaches(&self, col: u16) -> bool {
+		match self {
+			Self::Ascii(a) => a.reaches(col),
+			Self::Full(s) => s.reaches(col),
+		}
+	}
+
+	fn baseline(&self) -> Option<f32> {
+		match self {
+			Self::Ascii(a) => Some(a.baseline),
+			Self::Full(s) => s.para.lines.first().map(|l| l.baseline),
+		}
+	}
+
+	fn strokes(&self) -> &[Stroke] {
+		match self {
+			Self::Ascii(_) => &[],
+			Self::Full(s) => &s.strokes,
+		}
+	}
+
+	fn place_and_glyphs<'a>(
+		&'a mut self,
+		fonts: &mut text::FontSystem,
+		text: &str,
+		ascii: &AsciiCache,
+		from: (f32, f32),
+		mask: GlyphMask,
+		snapping: text::TextSnap,
+		scale: f32,
+		scratch: &'a mut Vec<gfx::GlyphInstance>,
+	) -> &'a [gfx::GlyphInstance] {
+		match self {
+			Self::Ascii(a) => {
+				if let Some(table) = ascii.slot(a.slot) {
+					a.place_into(fonts, text, table, from, mask, snapping, scale, scratch);
+					scratch.as_slice()
+				} else {
+					&[]
+				}
+			},
+			Self::Full(s) => {
+				s.place(fonts, from, mask, snapping, scale);
+				&s.glyphs
+			},
+		}
+	}
+
+	fn glyphs_for<'a>(
+		&'a self,
+		fonts: &mut text::FontSystem,
+		text: &str,
+		ascii: &AsciiCache,
+		from: (f32, f32),
+		mask: GlyphMask,
+		snapping: text::TextSnap,
+		scale: f32,
+		scratch: &'a mut Vec<gfx::GlyphInstance>,
+	) -> &'a [gfx::GlyphInstance] {
+		match self {
+			Self::Ascii(a) => {
+				if let Some(table) = ascii.slot(a.slot) {
+					a.place_into(fonts, text, table, from, mask, snapping, scale, scratch);
+					scratch.as_slice()
+				} else {
+					&[]
+				}
+			},
+			Self::Full(s) => &s.glyphs,
+		}
+	}
 }
 
 /// A run shaped at the current metrics, with what drawing it takes that
@@ -597,8 +1137,14 @@ impl Painted for Covered {
 					return;
 				};
 				let Cells { frame, snapped, .. } = &mut *cells;
-				let shapes = frame.rows.get_mut(row).and_then(|row| row.shaped.as_mut());
-				let (Some(shapes), Some(m)) = (shapes, frame.metrics) else {
+				let Some(m) = frame.metrics else {
+					return;
+				};
+				let Frame { rows, ascii, scratch: Scratch { glyphs: scratch_glyphs, .. }, .. } = frame;
+				let Some(row) = rows.get_mut(row) else {
+					return;
+				};
+				let (Some(runs), Some(shapes)) = (row.runs.as_deref(), row.shaped.as_mut()) else {
 					return;
 				};
 				// Moved as the cells' box was, not as this element's own, which
@@ -607,14 +1153,30 @@ impl Painted for Covered {
 				let mask = GlyphMask::new(font_smoothing(cx.style), ink.to_rgba8().rgb());
 				let radii = cx.radii();
 				cx.scene.push_clip(rect, radii);
-				for shaped in shapes.iter_mut().filter(|shaped| shaped.reaches(col)) {
-					let Some(line) = shaped.para.lines.first() else {
+				for (run, shaped) in runs
+					.iter()
+					.zip(shapes.iter_mut())
+					.filter_map(|(run, shaped)| Some((run, shaped.as_mut()?)))
+					.filter(|(_, shaped)| shaped.reaches(col))
+				{
+					let Some(line_baseline) = shaped.baseline() else {
 						continue;
 					};
 					let left = shaped.left(at.x - f32::from(col) * m.w, m);
-					let from = (left, at.y + line.baseline);
-					shaped.place(cx.fonts, from, mask, text_snap(cx.style), scale);
-					cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(ink));
+					let from = (left, at.y + line_baseline);
+					let glyphs = shaped.place_and_glyphs(
+						cx.fonts,
+						&run.text,
+						ascii,
+						from,
+						mask,
+						text_snap(cx.style),
+						scale,
+						scratch_glyphs,
+					);
+					if !glyphs.is_empty() {
+						cx.scene.glyphs(glyphs, &gfx::Paint::Solid(ink));
+					}
 				}
 				cx.scene.pop_clip();
 			},
@@ -662,6 +1224,108 @@ fn strokes(run: &Run, line: &text::Line, starts: &[usize], pitch: f32) -> Vec<St
 		.collect()
 }
 
+/// Whether run `i` of `runs` has at least one blank column right after it
+/// (used by [`Room::blank`] for last-cell overflow sizing).
+fn after_blank(runs: &[Run], i: usize) -> bool {
+	let run = &runs[i];
+	if run.multicell.is_some() {
+		return false;
+	}
+	let end = run.col + run.cols;
+	runs
+		.get(i + 1)
+		.is_none_or(|next| next.col > end || next.text.starts_with(' '))
+}
+
+/// Whether a cached [`ShapedRun`] for `old_runs[old_i]` remains bit-for-bit
+/// valid for `new_runs[new_i]`.
+fn can_reuse_shaped(
+	old_runs: &[Run],
+	old_i: usize,
+	new_runs: &[Run],
+	new_i: usize,
+	shaped: Option<&ShapedRun>,
+) -> bool {
+	let Some(shaped) = shaped else {
+		return false;
+	};
+	let (old, new) = (&old_runs[old_i], &new_runs[new_i]);
+	if old.col != new.col
+		|| old.cols != new.cols
+		|| old.multicell != new.multicell
+		|| old.pen.attrs.contains(Attrs::BOLD) != new.pen.attrs.contains(Attrs::BOLD)
+		|| old.pen.attrs.contains(Attrs::ITALIC) != new.pen.attrs.contains(Attrs::ITALIC)
+		|| old.text != new.text
+		|| old.clusters != new.clusters
+	{
+		return false;
+	}
+	match shaped {
+		ShapedRun::Ascii(_) => true,
+		ShapedRun::Full(_) => {
+			// Words whose letters join (`Whole::new`) can read neighboring
+			// runs across the row, so reshape them whenever the row changes.
+			!old.text.contains(joins) && after_blank(old_runs, old_i) == after_blank(new_runs, new_i)
+		},
+	}
+}
+
+/// Preserves unchanged prefix and suffix [`ShapedRun`] entries across a dirty
+/// row update, marking only the changed middle range as `None` to reshape on
+/// the next paint.
+fn preserve_shaped(
+	old_runs: &[Run],
+	new_runs: &[Run],
+	shaped: &mut Option<Vec<Option<ShapedRun>>>,
+) {
+	let Some(slots) = shaped.as_mut() else {
+		return;
+	};
+	if slots.len() != old_runs.len() || new_runs.is_empty() {
+		*shaped = None;
+		return;
+	}
+	let old_len = old_runs.len();
+	let new_len = new_runs.len();
+	let min_len = old_len.min(new_len);
+	let mut prefix = 0;
+	while prefix < min_len
+		&& can_reuse_shaped(old_runs, prefix, new_runs, prefix, slots[prefix].as_ref())
+	{
+		prefix += 1;
+	}
+	let mut suffix = 0;
+	let max_suffix = min_len - prefix;
+	while suffix < max_suffix
+		&& can_reuse_shaped(
+			old_runs,
+			old_len - 1 - suffix,
+			new_runs,
+			new_len - 1 - suffix,
+			slots[old_len - 1 - suffix].as_ref(),
+		) {
+		suffix += 1;
+	}
+	if prefix == 0 && suffix == 0 {
+		*shaped = None;
+		return;
+	}
+	if new_len > old_len {
+		slots.resize_with(new_len, || None);
+		for k in 0..suffix {
+			slots[new_len - 1 - k] = slots[old_len - 1 - k].take();
+		}
+	} else if new_len < old_len {
+		for k in (0..suffix).rev() {
+			slots[new_len - 1 - k] = slots[old_len - 1 - k].take();
+		}
+		slots.truncate(new_len);
+	}
+	for slot in &mut slots[prefix..new_len - suffix] {
+		*slot = None;
+	}
+}
+
 /// One visible row.
 #[derive(Default)]
 pub struct Row {
@@ -669,8 +1333,9 @@ pub struct Row {
 	pub runs: Option<Vec<Run>>,
 	/// Where [`Row::set_from`] read the runs (`None`: set otherwise).
 	source:   Option<Source>,
-	/// The runs shaped at the current metrics (one per run).
-	shaped:   Option<Vec<Shaped>>,
+	/// The runs shaped at the current metrics (one slot per run; `None` entries
+	/// are shaped lazily while unchanged prefix/suffix entries survive edits).
+	shaped:   Option<Vec<Option<ShapedRun>>>,
 	/// A shaped prompt bar's block backgrounds, drawn under its runs in
 	/// place of their cells' backgrounds.
 	plates:   Plates,
@@ -712,6 +1377,51 @@ impl Row {
 		changed
 	}
 
+	/// Like [`Row::set_from`], writing runs into `buf` and swapping `buf` with
+	/// the row's stored runs on change so `Vec<Run>` and per-run `String`
+	/// capacities recycle across dirty rows without reallocating.
+	pub fn set_from_into(
+		&mut self,
+		source: Source,
+		buf: &mut Vec<Run>,
+		read: impl FnOnce(&mut Vec<Run>),
+	) -> bool {
+		if self.source == Some(source) {
+			return false;
+		}
+		read(buf);
+		let changed = self.set_swap(buf);
+		self.source = Some(source);
+		changed
+	}
+
+	fn set_swap(&mut self, buf: &mut Vec<Run>) -> bool {
+		let moved = !self.plates.strips.is_empty();
+		self.plates = Plates::default();
+		self.set_runs_swap(buf) | moved
+	}
+
+	/// Like [`Row::set_swap`], keeping the plates.
+	fn set_runs_swap(&mut self, buf: &mut Vec<Run>) -> bool {
+		self.source = None;
+		for run in &mut *buf {
+			if !run.text.is_ascii() && run.text.contains(PLACEHOLDER_CHAR) {
+				blank_placeholders(run);
+			}
+		}
+		if self.runs.as_deref() == Some(buf.as_slice()) {
+			return false;
+		}
+		if let Some(existing) = &mut self.runs {
+			preserve_shaped(existing, buf, &mut self.shaped);
+			std::mem::swap(existing, buf);
+		} else {
+			self.runs = Some(std::mem::take(buf));
+			self.shaped = None;
+		}
+		true
+	}
+
 	/// A shaped prompt bar: `runs` (its text, in pens with their blocks'
 	/// backgrounds) over `plates`; false when both are unchanged.
 	pub fn set_shaped(&mut self, runs: Vec<Run>, plates: Plates) -> bool {
@@ -720,7 +1430,8 @@ impl Row {
 		self.set_runs(runs) | moved
 	}
 
-	/// Shows `runs`, dropping the shaping; false when they are unchanged.
+	/// Shows `runs`, preserving unchanged prefix/suffix shaping; false when
+	/// they are unchanged.
 	pub fn set(&mut self, runs: Vec<Run>) -> bool {
 		let moved = !self.plates.strips.is_empty();
 		self.plates = Plates::default();
@@ -737,15 +1448,19 @@ impl Row {
 	fn set_runs(&mut self, mut runs: Vec<Run>) -> bool {
 		self.source = None;
 		for run in &mut runs {
-			if run.text.contains(PLACEHOLDER_CHAR) {
+			if !run.text.is_ascii() && run.text.contains(PLACEHOLDER_CHAR) {
 				blank_placeholders(run);
 			}
 		}
 		if self.runs.as_ref() == Some(&runs) {
 			return false;
 		}
+		if let Some(existing) = &self.runs {
+			preserve_shaped(existing, &runs, &mut self.shaped);
+		} else {
+			self.shaped = None;
+		}
 		self.runs = Some(runs);
-		self.shaped = None;
 		true
 	}
 }
@@ -759,14 +1474,89 @@ impl Frame {
 	fn sync_faces(&mut self, style: &ComputedStyle, cascade: u64) {
 		let recascaded = std::mem::replace(&mut self.cascade, cascade) != cascade;
 		if self.faces.sync(style) || recascaded {
+			self.ascii.clear();
 			for row in &mut self.rows {
 				row.shaped = None;
 			}
 		}
 	}
 
+	/// Takes the reusable run buffer out of [`Frame::scratch`] for
+	/// [`crate::Grid::draw`] so `rows` can be updated in parallel.
+	pub(crate) fn take_scratch_runs(&mut self) -> Vec<Run> {
+		std::mem::take(&mut self.scratch.runs)
+	}
+
+	/// Returns the reusable run buffer to [`Frame::scratch`].
+	pub(crate) fn put_scratch_runs(&mut self, runs: Vec<Run>) {
+		self.scratch.runs = runs;
+	}
+
+	/// Takes the reusable row-top buffer out of [`Frame::scratch`].
+	pub(crate) fn take_scratch_tops(&mut self) -> Vec<f32> {
+		std::mem::take(&mut self.scratch.tops)
+	}
+
+	/// Returns the reusable row-top buffer to [`Frame::scratch`].
+	pub(crate) fn put_scratch_tops(&mut self, tops: Vec<f32>) {
+		self.scratch.tops = tops;
+	}
+
+	/// Takes the reusable extra-cursor buffer out of [`Frame::scratch`].
+	pub(crate) fn take_scratch_extras(&mut self) -> Vec<(u16, u16, CaretShape)> {
+		std::mem::take(&mut self.scratch.extras)
+	}
+
+	/// Returns the reusable extra-cursor buffer to [`Frame::scratch`].
+	pub(crate) fn put_scratch_extras(&mut self, extras: Vec<(u16, u16, CaretShape)>) {
+		self.scratch.extras = extras;
+	}
+
+	/// Takes the reusable native prompt-bar buffer out of [`Frame::scratch`].
+	pub(crate) fn take_scratch_bars(&mut self) -> Vec<(f32, stencil_term::RowBar)> {
+		std::mem::take(&mut self.scratch.bars)
+	}
+
+	/// Returns the reusable native prompt-bar buffer to [`Frame::scratch`].
+	pub(crate) fn put_scratch_bars(&mut self, bars: Vec<(f32, stencil_term::RowBar)>) {
+		self.scratch.bars = bars;
+	}
+
+	/// Takes the reusable styled/shaped prompt-bar buffer out of
+	/// [`Frame::scratch`].
+	pub(crate) fn take_scratch_styled(&mut self) -> Vec<(f32, Vec<Run>, Option<Plates>)> {
+		std::mem::take(&mut self.scratch.styled)
+	}
+
+	/// Returns the reusable styled/shaped prompt-bar buffer to
+	/// [`Frame::scratch`].
+	pub(crate) fn put_scratch_styled(&mut self, styled: Vec<(f32, Vec<Run>, Option<Plates>)>) {
+		self.scratch.styled = styled;
+	}
+
+	/// Takes the reusable tall-multicell carry buffer out of [`Frame::scratch`].
+	pub(crate) fn take_scratch_carry(&mut self) -> Vec<(i64, f32, Vec<Run>)> {
+		std::mem::take(&mut self.scratch.carry)
+	}
+
+	/// Returns the reusable tall-multicell carry buffer to [`Frame::scratch`].
+	pub(crate) fn put_scratch_carry(&mut self, carry: Vec<(i64, f32, Vec<Run>)>) {
+		self.scratch.carry = carry;
+	}
+
+	/// Takes the reusable carried-slot mapping out of [`Frame::scratch`].
+	pub(crate) fn take_scratch_carried(&mut self) -> Vec<(i64, u16)> {
+		std::mem::take(&mut self.scratch.carried)
+	}
+
+	/// Returns the reusable carried-slot mapping to [`Frame::scratch`].
+	pub(crate) fn put_scratch_carried(&mut self, carried: Vec<(i64, u16)>) {
+		self.scratch.carried = carried;
+	}
+
 	/// Forgets every row's runs and shaping (new metrics or colors).
 	pub fn invalidate(&mut self) {
+		self.ascii.clear();
 		for row in &mut self.rows {
 			*row = Row::default();
 		}
@@ -843,7 +1633,7 @@ pub fn paint_retained(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 	let content = cx.content.raw();
 	let bounds = gfx::Rect::new(content.x, content.y, content.w, h);
 	cx.retained(CELLS_KEY, version, stencil_ui::PxRect::new(bounds), |cx| {
-		paint(frame, cx, window_y)
+		paint(frame, cx, window_y);
 	});
 }
 
@@ -857,6 +1647,19 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 	};
 	frame.inks.sync(cx.style);
 	frame.sync_faces(cx.style, cx.fonts.cascade_generation());
+	let ascii_key = AsciiKey {
+		font_px:   m.font,
+		w_bits:    m.w.to_bits(),
+		h_bits:    m.h.to_bits(),
+		adv_bits:  m.advance.to_bits(),
+		scale:     cx.scale.to_bits(),
+		dev_scale: cx.fonts.device_scale().to_bits(),
+	};
+	if frame.ascii.sync(ascii_key) {
+		for row in &mut frame.rows {
+			row.shaped = None;
+		}
+	}
 	let style = cx.style;
 	// The cell font's text style, built only when a row is shaped or a run
 	// underlined.
@@ -895,7 +1698,8 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		blink_off,
 		inks,
 		faces,
-		scratch: Scratch { looks, starts, under },
+		ascii,
+		scratch: Scratch { looks, starts, glyphs: scratch_glyphs, under, .. },
 		hit,
 		links,
 		pictures,
@@ -925,6 +1729,48 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		} else {
 			1.0
 		}
+	};
+	let run_style = |attrs, multicell: Option<Multicell>| {
+		let mut s = faces.style(base(), attrs);
+		if let Some(k) = multicell.map(multicell_scale) {
+			s.size *= k;
+			s.line_height = LineHeight::Px(m.h * k);
+		}
+		s
+	};
+	let run_fg = |r: usize, run: &Run, look: &Look, plates: &Plates, keep: f32| -> (Rgba, Rgba) {
+		let mut fg = inks.tone(look.fg);
+		// A past bar's block text: its full ink, clamped to read on the
+		// faded block (never faded toward the background itself).
+		let past_block = match look.back {
+			Some(Back::Tone(tone))
+				if keep < 1.0 && plates.strips.iter().any(|s| s.covers(run.col)) =>
+			{
+				Some(
+					shape::mix(inks.tone(Tone::Bg), inks.tone(tone), keep)
+						.to_rgba8()
+						.rgb(),
+				)
+			},
+			_ => None,
+		};
+		if let Some(block) = past_block {
+			let fixed = fg.to_rgba8().rgb().with_contrast(block, PAST_CONTRAST);
+			fg = Rgba::from(fixed);
+		}
+		if look.attrs.contains(Attrs::DIM) && past_block.is_none() {
+			fg = fg.fade(DIM);
+		}
+		// The find's current match is a solid yellow plate: its text
+		// reads in dark ink in both themes, as Apple's find indicator.
+		// (Marks split runs at a match's edges, so a run is in or out.)
+		let own = fg;
+		if hit.is_some_and(|(hr, c, n)| {
+			usize::from(hr) == r && run.col >= c && run.col + run.cols <= c + n
+		}) {
+			fg = Rgba::from(HIT_INK);
+		}
+		(own, fg)
 	};
 	// Draws what lies behind row `r`'s text.
 	let backs = |cx: &mut PaintCx<'_>, r: usize, runs: &[Run], looks: &[Look], plates: &Plates| {
@@ -1013,149 +1859,203 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		looks.clear();
 		looks.extend(runs.iter().map(|run| look(run, palette, bold_bright)));
 	};
-	// Pictures between the backgrounds and the text need every row's
-	// background down before them; without one a row draws in one go. So does
-	// the composition always: its background hides the text and pictures under
-	// it.
-	let layered = pictures.iter().any(|p| p.layer == Layer::UnderText);
-	if layered {
-		for (r, row) in rows.iter().enumerate() {
-			if *composed == Some(r) {
-				continue;
-			}
-			if let Some(runs) = &row.runs {
-				look_up(looks, runs);
-				backs(cx, r, runs, looks, &row.plates);
-			}
-		}
-		draw_pictures(cx, pictures, Layer::UnderText, origin);
-	}
-	for (r, row) in rows.iter_mut().enumerate() {
-		let Some(runs) = &row.runs else {
-			continue;
-		};
-		let top = oy + row_down(r);
-		let plates = &row.plates;
-		let keep = kept(plates);
-		look_up(looks, runs);
-		if !layered || *composed == Some(r) {
-			backs(cx, r, runs, looks, plates);
-		}
-		let run_style = |attrs, multicell: Option<Multicell>| {
-			let mut s = faces.style(base(), attrs);
-			if let Some(k) = multicell.map(multicell_scale) {
-				s.size *= k;
-				s.line_height = LineHeight::Px(m.h * k);
-			}
-			s
-		};
-		let shapes = row.shaped.get_or_insert_with(|| {
-			looks
-				.iter()
-				.enumerate()
-				.map(|(i, look)| {
-					let whole = Whole::new(runs, i);
-					let style = run_style(look.attrs, whole.run.multicell);
-					let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
-					let laid = text::layout(cx.fonts, &[item], None, &para);
-					// Ink a device pixel over its cell keeps its size, italic
-					// ink up to half a cell (its slant), as kitty keeps them.
-					let tolerance = if faces.drawn(look.attrs).contains(Attrs::ITALIC)
-						&& whole.run.multicell.is_none()
-					{
-						m.w * 0.5
-					} else {
-						1.0 / scale
-					};
-					Shaped::new(whole, laid, cx.fonts, m, tolerance, starts)
-				})
-				.collect()
+	// Ensures every run on `row` has a cached `ShapedRun`, reusing any
+	// preserved prefix/suffix slots across dirty row updates.
+	let shape_row = |cx: &mut PaintCx<'_>,
+	                 runs: &[Run],
+	                 looks: &[Look],
+	                 shaped: &mut Option<Vec<Option<ShapedRun>>>,
+	                 ascii: &mut AsciiCache,
+	                 starts: &mut Vec<usize>| {
+		let shapes = shaped.get_or_insert_with(|| {
+			let mut v = Vec::with_capacity(runs.len());
+			v.resize_with(runs.len(), || None);
+			v
 		});
-		for ((run, look), shaped) in runs.iter().zip(&*looks).zip(shapes.iter_mut()) {
-			let Some(line) = shaped.para.lines.first() else {
+		if shapes.len() != runs.len() {
+			shapes.clear();
+			shapes.resize_with(runs.len(), || None);
+		}
+		for (i, (look, slot)) in looks.iter().zip(shapes.iter_mut()).enumerate() {
+			if slot.is_some() {
+				continue;
+			}
+			let run = &runs[i];
+			let drawn = faces.drawn(look.attrs);
+			// Ink a device pixel over its cell keeps its size, italic
+			// ink up to half a cell (its slant), as kitty keeps them.
+			let tolerance = if drawn.contains(Attrs::ITALIC) && run.multicell.is_none() {
+				m.w * 0.5
+			} else {
+				1.0 / scale
+			};
+			if run.multicell.is_none()
+				&& run.clusters.is_empty()
+				&& run.text.len() == usize::from(run.cols)
+				&& run.text.is_ascii()
+			{
+				let slot_idx = ascii_slot(drawn);
+				if let Some(table) = ascii.get_or_build(slot_idx, cx.fonts, m, tolerance, scale, || {
+					run_style(look.attrs, None)
+				}) && table.supports(run.text.as_bytes())
+				{
+					*slot = Some(ShapedRun::Ascii(AsciiRun::new(run.col, run.cols, slot_idx, table, m)));
+					continue;
+				}
+			}
+			let whole = Whole::new(runs, i);
+			let style = run_style(look.attrs, whole.run.multicell);
+			let item = InlineItem::Text { text: whole.run.text.clone(), style, span: 0 };
+			let laid = text::layout(cx.fonts, &[item], None, &para);
+			*slot = Some(ShapedRun::Full(Box::new(Shaped::new(
+				whole, laid, cx.fonts, m, tolerance, starts,
+			))));
+		}
+	};
+	// Emits sprite strokes (box-drawing/blocks/powerline/branch) for row `r`
+	// into `cx.scene` before any glyph runs so sprites stay under glyphs and
+	// batch contiguously with fills/paths.
+	let emit_strokes = |cx: &mut PaintCx<'_>,
+	                    r: usize,
+	                    top: f32,
+	                    runs: &[Run],
+	                    looks: &[Look],
+	                    plates: &Plates,
+	                    shapes: &[Option<ShapedRun>]| {
+		let keep = kept(plates);
+		for ((run, look), shaped_slot) in runs.iter().zip(looks).zip(shapes.iter()) {
+			let Some(shaped) = shaped_slot.as_ref() else {
 				continue;
 			};
-			let left = ox + f32::from(run.col) * m.w;
-			let from = shaped.left(ox, m);
-			let baseline = snap(top + line.baseline);
-			let mut fg = inks.tone(look.fg);
-			// A past bar's block text: its full ink, clamped to read on the
-			// faded block (never faded toward the background itself).
-			let past_block = match look.back {
-				Some(Back::Tone(tone))
-					if keep < 1.0 && plates.strips.iter().any(|s| s.covers(run.col)) =>
-				{
-					Some(
-						shape::mix(inks.tone(Tone::Bg), inks.tone(tone), keep)
-							.to_rgba8()
-							.rgb(),
-					)
-				},
-				_ => None,
-			};
-			if let Some(block) = past_block {
-				let fixed = fg.to_rgba8().rgb().with_contrast(block, PAST_CONTRAST);
-				fg = Rgba::from(fixed);
-			}
-			if look.attrs.contains(Attrs::DIM) && past_block.is_none() {
-				fg = fg.fade(DIM);
-			}
-			// The find's current match is a solid yellow plate: its text
-			// reads in dark ink in both themes, as Apple's find indicator.
-			// (Marks split runs at a match's edges, so a run is in or out.)
-			let own = fg;
-			if hit.is_some_and(|(hr, c, n)| {
-				usize::from(hr) == r && run.col >= c && run.col + run.cols <= c + n
-			}) {
-				fg = Rgba::from(HIT_INK);
+			if shaped.strokes().is_empty() || shaped.baseline().is_none() {
+				continue;
 			}
 			let hidden =
 				look.attrs.contains(Attrs::HIDDEN) || (*blink_off && look.attrs.contains(Attrs::BLINK));
-			if !hidden {
-				let mask = GlyphMask::new(smoothing, fg.to_rgba8().rgb());
-				for stroke in &shaped.strokes {
-					let rect = gfx::Rect::new(from + stroke.x, top, stroke.w, m.h);
-					stroke.sprite.draw(cx, rect, scale, fg);
-				}
-				shaped.place(cx.fonts, (from, baseline), mask, snapping, scale);
-				let clip = run.multicell;
-				if let Some(b) = clip {
-					let box_rect = gfx::Rect::new(
-						left,
-						top,
-						f32::from(run.cols) * m.w,
-						f32::from(b.cells_high()) * m.h,
-					);
-					cx.scene.push_clip(box_rect, gfx::Radii::ZERO);
-				}
-				let found = hit.filter(|h| usize::from(h.0) == r && run.text.contains(joins));
-				if let Some((_, col, cols)) = found {
-					// Letters that join may lie across the match's edges: dark on
-					// its plate only.
-					let x = |col: u16| snap(ox + f32::from(col) * m.w);
-					let end = runs.last().map_or_default(|last| last.col + last.cols);
-					let edges = [ox - m.w, x(col), x(col + cols), x(end + 1)];
-					let block_h = run
-						.multicell
-						.map_or(m.h, |b| f32::from(b.cells_high()) * m.h);
-					for (i, ink) in [own, Rgba::from(HIT_INK), own].into_iter().enumerate() {
-						let w = edges[i + 1] - edges[i];
-						let part = gfx::Rect::new(edges[i], top - m.h, w, block_h + m.h * 2.0);
-						cx.scene.push_clip(part, gfx::Radii::ZERO);
-						cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(ink));
-						cx.scene.pop_clip();
-					}
-				} else {
-					cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(fg));
-				}
-				if clip.is_some() {
-					cx.scene.pop_clip();
-				}
-			}
-			let strike = look.attrs.contains(Attrs::STRIKE);
-			if look.underline == Underline::None && !strike {
+			if hidden {
 				continue;
 			}
+			let (_, fg) = run_fg(r, run, look, plates, keep);
+			let from = shaped.left(ox, m);
+			for stroke in shaped.strokes() {
+				let rect = gfx::Rect::new(from + stroke.x, top, stroke.w, m.h);
+				stroke.sprite.draw(cx, rect, scale, fg);
+			}
+		}
+	};
+	// Emits all glyph runs of row `r` into `cx.scene`, returning whether the
+	// row also has strikes or underlines for the overlay pass.
+	let emit_glyphs = |cx: &mut PaintCx<'_>,
+	                   r: usize,
+	                   top: f32,
+	                   runs: &[Run],
+	                   looks: &[Look],
+	                   plates: &Plates,
+	                   shapes: &mut [Option<ShapedRun>],
+	                   ascii: &AsciiCache,
+	                   scratch_glyphs: &mut Vec<gfx::GlyphInstance>|
+	 -> bool {
+		let keep = kept(plates);
+		let mut has_overlays = false;
+		for ((run, look), shaped_slot) in runs.iter().zip(looks).zip(shapes.iter_mut()) {
+			let Some(shaped) = shaped_slot.as_mut() else {
+				continue;
+			};
+			let Some(line_baseline) = shaped.baseline() else {
+				continue;
+			};
+			let hidden =
+				look.attrs.contains(Attrs::HIDDEN) || (*blink_off && look.attrs.contains(Attrs::BLINK));
+			if (!hidden && look.attrs.contains(Attrs::STRIKE)) || look.underline != Underline::None {
+				has_overlays = true;
+			}
+			if hidden {
+				continue;
+			}
+			let (own, fg) = run_fg(r, run, look, plates, keep);
+			let left = ox + f32::from(run.col) * m.w;
+			let from = shaped.left(ox, m);
+			let baseline = snap(top + line_baseline);
+			let mask = GlyphMask::new(smoothing, fg.to_rgba8().rgb());
+			let glyphs = shaped.place_and_glyphs(
+				cx.fonts,
+				&run.text,
+				ascii,
+				(from, baseline),
+				mask,
+				snapping,
+				scale,
+				scratch_glyphs,
+			);
+			if glyphs.is_empty() {
+				continue;
+			}
+			let clip = run.multicell;
+			if let Some(b) = clip {
+				let box_rect = gfx::Rect::new(
+					left,
+					top,
+					f32::from(run.cols) * m.w,
+					f32::from(b.cells_high()) * m.h,
+				);
+				cx.scene.push_clip(box_rect, gfx::Radii::ZERO);
+			}
+			let found = hit.filter(|h| usize::from(h.0) == r && run.text.contains(joins));
+			if let Some((_, col, cols)) = found {
+				// Letters that join may lie across the match's edges: dark on
+				// its plate only.
+				let x = |col: u16| snap(ox + f32::from(col) * m.w);
+				let end = runs.last().map_or_default(|last| last.col + last.cols);
+				let edges = [ox - m.w, x(col), x(col + cols), x(end + 1)];
+				let block_h = run
+					.multicell
+					.map_or(m.h, |b| f32::from(b.cells_high()) * m.h);
+				for (i, ink) in [own, Rgba::from(HIT_INK), own].into_iter().enumerate() {
+					let w = edges[i + 1] - edges[i];
+					let part = gfx::Rect::new(edges[i], top - m.h, w, block_h + m.h * 2.0);
+					cx.scene.push_clip(part, gfx::Radii::ZERO);
+					cx.scene.glyphs(glyphs, &gfx::Paint::Solid(ink));
+					cx.scene.pop_clip();
+				}
+			} else {
+				cx.scene.glyphs(glyphs, &gfx::Paint::Solid(fg));
+			}
+			if clip.is_some() {
+				cx.scene.pop_clip();
+			}
+		}
+		has_overlays
+	};
+	// Emits strikes, underlines, link underlines, and extra cursors for row `r`.
+	let emit_overlays = |cx: &mut PaintCx<'_>,
+	                     r: usize,
+	                     top: f32,
+	                     runs: &[Run],
+	                     looks: &[Look],
+	                     plates: &Plates,
+	                     shapes: &[Option<ShapedRun>],
+	                     ascii: &AsciiCache,
+	                     gaps: &mut Vec<(f32, f32)>,
+	                     scratch_glyphs: &mut Vec<gfx::GlyphInstance>,
+	                     under: &mut Vec<gfx::GlyphInstance>| {
+		let keep = kept(plates);
+		for ((run, look), shaped_slot) in runs.iter().zip(looks).zip(shapes.iter()) {
+			let Some(shaped) = shaped_slot.as_ref() else {
+				continue;
+			};
+			let Some(line_baseline) = shaped.baseline() else {
+				continue;
+			};
+			let hidden =
+				look.attrs.contains(Attrs::HIDDEN) || (*blink_off && look.attrs.contains(Attrs::BLINK));
+			let strike = look.attrs.contains(Attrs::STRIKE);
+			if look.underline == Underline::None && (!strike || hidden) {
+				continue;
+			}
+			let (_, fg) = run_fg(r, run, look, plates, keep);
+			let left = ox + f32::from(run.col) * m.w;
+			let from = shaped.left(ox, m);
+			let baseline = snap(top + line_baseline);
 			// The face the glyphs use; a style without families of its own
 			// keeps the upright face's metrics.
 			let mut style = run_style(look.attrs, run.multicell);
@@ -1183,10 +2083,19 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 				Underline::Double => &[0.0, 2.0],
 				_ => &[],
 			};
-			if !lines.is_empty() && !hidden && !shaped.para.lines.is_empty() {
+			if !lines.is_empty() && !hidden && shaped.baseline().is_some() {
 				gaps.clear();
 				let reach = lines.last().copied().unwrap_or(0.0).mul_add(t, t);
-				ink_gaps(cx.fonts, shaped, from, (y - baseline, y + reach - baseline), t, gaps);
+				ink_gaps(
+					cx.fonts,
+					shaped,
+					run,
+					ascii,
+					from,
+					(y - baseline, y + reach - baseline),
+					t,
+					gaps,
+				);
 				let paint = gfx::Paint::Solid(color);
 				for &k in lines {
 					skip_ink_line(cx, (left, left + width), k.mul_add(t, y), t, gaps, &paint);
@@ -1198,23 +2107,28 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		// The host's link underlines on this row (a ⌘-hovered path), in
 		// `--tv-link`, skipping descenders as the DOM's `skip-ink: auto`.
 		for &(_, col, cols) in links.iter().filter(|l| usize::from(l.0) == r) {
-			for (run, shaped) in runs.iter().zip(shapes.iter()) {
+			for (run, shaped_slot) in runs.iter().zip(shapes.iter()) {
+				let Some(shaped) = shaped_slot.as_ref() else {
+					continue;
+				};
 				let (s, e) = (run.col.max(col), (run.col + run.cols).min(col + cols));
 				if s >= e {
 					continue;
 				}
-				let Some(line) = shaped.para.lines.first() else {
+				let Some(line_baseline) = shaped.baseline() else {
 					continue;
 				};
 				let metrics = cx.fonts.metrics(&run_style(Attrs::EMPTY, run.multicell));
 				let t = snap(metrics.underline_thickness.max(1.0 / scale)).max(1.0 / scale);
-				let baseline = snap(top + line.baseline);
+				let baseline = snap(top + line_baseline);
 				let y = snap(baseline + metrics.underline_offset);
 				let (x0, x1) = (ox + f32::from(s) * m.w, ox + f32::from(e) * m.w);
 				gaps.clear();
 				ink_gaps(
 					cx.fonts,
 					shaped,
+					run,
+					ascii,
 					shaped.left(ox, m),
 					(y - baseline, y + t - baseline),
 					t,
@@ -1228,7 +2142,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		for &(_, col, shape) in extra_cursors.iter().filter(|c| usize::from(c.0) == r) {
 			let under_cursor = runs
 				.iter()
-				.zip(&*looks)
+				.zip(looks)
 				.zip(shapes.iter())
 				.find(|((run, _), _)| run.col <= col && col < run.col + run.cols);
 			// Reverse video takes the cell's own colors.
@@ -1257,35 +2171,207 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 			let rect = shape.of(cell, THIN);
 			cx.scene
 				.fill(rect, shape.radii(rect), &gfx::Paint::Solid(fill));
+			let mask = GlyphMask::new(smoothing, ink.to_rgba8().rgb());
 			// A joined word or sized block: recolor only the ink inside the
 			// cursor.
 			if shape.covers()
 				&& (under_cursor.is_some_and(|((run, _), _)| sized_ink(run)) || in_word(runs, col))
 			{
 				cx.scene.push_clip(rect, shape.radii(rect));
-				for shaped in shapes.iter().filter(|shaped| shaped.reaches(col)) {
-					cx.scene.glyphs(&shaped.glyphs, &gfx::Paint::Solid(ink));
+				for ((run, look), shaped) in runs
+					.iter()
+					.zip(looks)
+					.zip(shapes.iter())
+					.filter_map(|((run, look), s)| Some(((run, look), s.as_ref()?)))
+					.filter(|(_, shaped)| shaped.reaches(col))
+				{
+					if look.attrs.contains(Attrs::HIDDEN)
+						|| (*blink_off && look.attrs.contains(Attrs::BLINK))
+					{
+						continue;
+					}
+					let Some(line_baseline) = shaped.baseline() else {
+						continue;
+					};
+					let from = shaped.left(ox, m);
+					let baseline = snap(top + line_baseline);
+					let glyphs = shaped.glyphs_for(
+						cx.fonts,
+						&run.text,
+						ascii,
+						(from, baseline),
+						mask,
+						snapping,
+						scale,
+						scratch_glyphs,
+					);
+					if !glyphs.is_empty() {
+						cx.scene.glyphs(glyphs, &gfx::Paint::Solid(ink));
+					}
 				}
 				cx.scene.pop_clip();
 				continue;
 			}
-			let Some((_, shaped)) = under_cursor.filter(|_| shape.covers()) else {
+			let Some(((run, look), Some(shaped))) = under_cursor.filter(|_| shape.covers()) else {
+				continue;
+			};
+			if look.attrs.contains(Attrs::HIDDEN) || (*blink_off && look.attrs.contains(Attrs::BLINK))
+			{
+				continue;
+			}
+			let Some(line_baseline) = shaped.baseline() else {
 				continue;
 			};
 			let left = shaped.left(ox, m);
+			let baseline = snap(top + line_baseline);
 			// A glyph belongs to the cell its pen starts nearest to.
 			let within = (x0 - m.w * 0.5)..(x0 + m.w * 0.5);
+			let glyphs = shaped.glyphs_for(
+				cx.fonts,
+				&run.text,
+				ascii,
+				(left, baseline),
+				mask,
+				snapping,
+				scale,
+				scratch_glyphs,
+			);
 			under.clear();
-			under.extend(shaped.glyphs.iter().filter(|g| within.contains(&g.x)));
-			cx.scene.glyphs(under.as_slice(), &gfx::Paint::Solid(ink));
+			under.extend(glyphs.iter().filter(|g| within.contains(&g.x)));
+			if !under.is_empty() {
+				cx.scene.glyphs(under.as_slice(), &gfx::Paint::Solid(ink));
+			}
 			for stroke in shaped
-				.strokes
+				.strokes()
 				.iter()
 				.filter(|s| within.contains(&(left + s.x)))
 			{
 				let rect = gfx::Rect::new(left + stroke.x, top, stroke.w, m.h);
 				stroke.sprite.draw(cx, rect, scale, ink);
 			}
+		}
+	};
+
+	// Pass 1: emit all non-composed row backgrounds (and selection/mark/bar
+	// fills) contiguously before any glyph runs so fills batch cleanly without
+	// per-row pipeline switches and later rows never clip earlier descenders.
+	for (r, row) in rows.iter().enumerate() {
+		if *composed == Some(r) {
+			continue;
+		}
+		if let Some(runs) = &row.runs {
+			look_up(looks, runs);
+			backs(cx, r, runs, looks, &row.plates);
+		}
+	}
+	draw_pictures(cx, pictures, Layer::UnderText, origin);
+
+	// Pass 2: ensure all non-composed rows are shaped and emit sprite strokes
+	// contiguously before any glyph runs so sprites draw under glyphs and
+	// batch cleanly without extra pipeline switches.
+	for (r, row) in rows.iter_mut().enumerate() {
+		if *composed == Some(r) {
+			continue;
+		}
+		let Some(runs) = &row.runs else {
+			continue;
+		};
+		let needs_shape = row
+			.shaped
+			.as_ref()
+			.is_none_or(|shapes| shapes.len() != runs.len() || shapes.iter().any(Option::is_none));
+		let has_strokes = !needs_shape
+			&& row.shaped.as_deref().is_some_and(|shapes| {
+				shapes
+					.iter()
+					.any(|s| s.as_ref().is_some_and(|s| !s.strokes().is_empty()))
+			});
+		if needs_shape || has_strokes {
+			let top = oy + row_down(r);
+			look_up(looks, runs);
+			if needs_shape {
+				shape_row(cx, runs, looks, &mut row.shaped, ascii, starts);
+			}
+			if let Some(shapes) = row.shaped.as_deref() {
+				emit_strokes(cx, r, top, runs, looks, &row.plates, shapes);
+			}
+		}
+	}
+
+	// Pass 3: emit all non-composed glyph runs contiguously, then any
+	// underline/strikethrough, link, and extra-cursor overlays.
+	let mut any_overlays = !links.is_empty() || !extra_cursors.is_empty();
+	for (r, row) in rows.iter_mut().enumerate() {
+		if *composed == Some(r) {
+			continue;
+		}
+		let (Some(runs), Some(shapes)) = (&row.runs, row.shaped.as_mut()) else {
+			continue;
+		};
+		let top = oy + row_down(r);
+		look_up(looks, runs);
+		any_overlays |=
+			emit_glyphs(cx, r, top, runs, looks, &row.plates, shapes, ascii, scratch_glyphs);
+	}
+	if any_overlays {
+		for (r, row) in rows.iter().enumerate() {
+			if *composed == Some(r) {
+				continue;
+			}
+			let (Some(runs), Some(shapes)) = (&row.runs, row.shaped.as_deref()) else {
+				continue;
+			};
+			let top = oy + row_down(r);
+			look_up(looks, runs);
+			emit_overlays(
+				cx,
+				r,
+				top,
+				runs,
+				looks,
+				&row.plates,
+				shapes,
+				ascii,
+				gaps,
+				scratch_glyphs,
+				under,
+			);
+		}
+	}
+
+	// IME composition row paints last over the cursor row's text and
+	// `UnderText` pictures: background clear, then its own strokes, glyphs,
+	// and overlays.
+	if let Some(r) = *composed
+		&& let Some(row) = rows.get_mut(r)
+		&& let Some(runs) = &row.runs
+	{
+		let top = oy + row_down(r);
+		look_up(looks, runs);
+		backs(cx, r, runs, looks, &row.plates);
+		shape_row(cx, runs, looks, &mut row.shaped, ascii, starts);
+		if let Some(shapes) = row.shaped.as_deref() {
+			emit_strokes(cx, r, top, runs, looks, &row.plates, shapes);
+		}
+		let mut composed_overlays = !links.is_empty() || !extra_cursors.is_empty();
+		if let Some(shapes) = row.shaped.as_mut() {
+			composed_overlays |=
+				emit_glyphs(cx, r, top, runs, looks, &row.plates, shapes, ascii, scratch_glyphs);
+		}
+		if composed_overlays && let Some(shapes) = row.shaped.as_deref() {
+			emit_overlays(
+				cx,
+				r,
+				top,
+				runs,
+				looks,
+				&row.plates,
+				shapes,
+				ascii,
+				gaps,
+				scratch_glyphs,
+				under,
+			);
 		}
 	}
 	draw_pictures(cx, pictures, Layer::OverText, origin);
@@ -1300,30 +2386,62 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 /// band breaks (CSS `text-decoration-skip-ink: auto`).
 fn ink_gaps(
 	fonts: &mut text::FontSystem,
-	shaped: &Shaped,
+	shaped: &ShapedRun,
+	run: &Run,
+	ascii: &AsciiCache,
 	left: f32,
 	band: (f32, f32),
 	clearance: f32,
 	gaps: &mut Vec<(f32, f32)>,
 ) {
-	let Some(line) = shaped.para.lines.first() else {
-		return;
-	};
-	let mut shift = shaped.shifts.iter().copied();
-	let mut fitted = shaped.sizes.iter().copied();
-	for grun in &line.runs {
-		for g in &grun.glyphs {
-			let pen = left + g.x + shift.next().unwrap_or(0.0);
-			let fitted = fitted.next().unwrap_or(1.0);
-			let (size, y) = (grun.size * fitted, g.y * fitted);
-			if size <= 0.0 {
-				continue;
+	match shaped {
+		ShapedRun::Ascii(a) => {
+			let Some(table) = ascii.slot(a.slot) else {
+				return;
+			};
+			if a.size <= 0.0 {
+				return;
 			}
-			let (top, bottom) = ((band.0 - y) / size, (band.1 - y) / size);
-			if let Some((l, r)) = fonts.ink_across(grun.font, g.glyph, top, bottom) {
-				gaps.push((pen + l * size - clearance, pen + r * size + clearance));
+			let start_x = left + a.inset;
+			for (i, &b) in run.text.as_bytes().iter().enumerate() {
+				let Some(ag) = b
+					.checked_sub(ASCII_START)
+					.and_then(|k| table.glyphs.get(usize::from(k)).copied())
+					.flatten()
+				else {
+					continue;
+				};
+				if !ag.has_ink {
+					continue;
+				}
+				let pen = start_x + f32::from(i as u16) * a.pitch;
+				let (top, bottom) = ((band.0 - ag.y_offset) / a.size, (band.1 - ag.y_offset) / a.size);
+				if let Some((l, r)) = fonts.ink_across(a.font, ag.glyph, top, bottom) {
+					gaps.push((pen + l * a.size - clearance, pen + r * a.size + clearance));
+				}
 			}
-		}
+		},
+		ShapedRun::Full(shaped) => {
+			let Some(line) = shaped.para.lines.first() else {
+				return;
+			};
+			let mut shift = shaped.shifts.iter().copied();
+			let mut fitted = shaped.sizes.iter().copied();
+			for grun in &line.runs {
+				for g in &grun.glyphs {
+					let pen = left + g.x + shift.next().unwrap_or(0.0);
+					let fitted = fitted.next().unwrap_or(1.0);
+					let (size, y) = (grun.size * fitted, g.y * fitted);
+					if size <= 0.0 {
+						continue;
+					}
+					let (top, bottom) = ((band.0 - y) / size, (band.1 - y) / size);
+					if let Some((l, r)) = fonts.ink_across(grun.font, g.glyph, top, bottom) {
+						gaps.push((pen + l * size - clearance, pen + r * size + clearance));
+					}
+				}
+			}
+		},
 	}
 }
 
@@ -1637,7 +2755,7 @@ fn is_sized_multicell(b: Multicell, cell_w: Option<u16>) -> bool {
 }
 
 /// A covering cursor needs the shaped ink of this block, not a cell glyph.
-pub(super) fn sized_ink(run: &Run) -> bool {
+pub fn sized_ink(run: &Run) -> bool {
 	run.multicell
 		.is_some_and(|b| is_sized_multicell(b, char_cols(run)))
 }
@@ -1786,7 +2904,10 @@ fn underline(
 #[cfg(test)]
 mod tests {
 	use stencil_term::Pen;
-	use stencil_ui::text::{FontSystem, GlyphRun, Line, PlacedGlyph};
+	use stencil_ui::{
+		css::values::Ligatures,
+		text::{FontSystem, GlyphRun, Line, PlacedGlyph},
+	};
 
 	use super::*;
 
@@ -2406,5 +3527,322 @@ mod tests {
 				.collect::<Vec<_>>(),
 			[(0, "L"), (3, "R")]
 		);
+	}
+
+	#[test]
+	fn ascii_fast_path_matches_full_shaping_glyph_for_glyph() {
+		let mut fonts = fonts();
+		let m = Metrics { font: 13, w: 8.5, h: 18.0, advance: 7.8 };
+		let para_style = ParagraphStyle {
+			white_space: WhiteSpace::Pre,
+			direction: text::Direction::LtrOverride,
+			..ParagraphStyle::default()
+		};
+		let cases = [
+			(Ligatures::NONE, "fn render_frame(x: i32, y: f32) -> bool { gjpqy != 0 }"),
+			(Ligatures::default(), "fn render frame gjpqy"),
+		];
+
+		for (ligatures, text) in cases {
+			let mut screen = stencil_term::Screen::new(80, 1);
+			screen.feed(text.as_bytes());
+			let runs = screen.runs(0);
+			let run = &runs[0];
+
+			for (weight, italic, scale, snap) in [
+				(400.0, false, 1.0, text::TextSnap::None),
+				(400.0, false, 2.0, text::TextSnap::Pixel),
+				(700.0, false, 2.0, text::TextSnap::None),
+				(400.0, true, 2.0, text::TextSnap::None),
+			] {
+				let style = TextStyle {
+					families: font_families("\"Ioskeley Mono Term\""),
+					size: f32::from(m.font),
+					line_height: LineHeight::Px(m.h),
+					weight,
+					italic,
+					ligatures,
+					..TextStyle::default()
+				};
+				let tolerance = if italic { m.w * 0.5 } else { 1.0 / scale };
+				let table = AsciiTable::build(&mut fonts, &style, m, tolerance, scale)
+					.expect("Ioskeley Mono Term builds an ASCII table");
+				assert!(table.supports(run.text.as_bytes()));
+
+				let whole = Whole::new(&runs, 0);
+				let item =
+					InlineItem::Text { text: whole.run.text.clone(), style: style.clone(), span: 0 };
+				let para = text::layout(&mut fonts, &[item], None, &para_style);
+				let mut full = Shaped::new(whole, para, &mut fonts, m, tolerance, &mut Vec::new());
+
+				let fast = AsciiRun::new(run.col, run.cols, 0, &table, m);
+				let full_baseline = full.para.lines[0].baseline;
+				assert_eq!(fast.baseline.to_bits(), full_baseline.to_bits());
+
+				let mut fast_glyphs = Vec::new();
+				for mask in [GlyphMask::Antialiased, GlyphMask::Aliased, GlyphMask::Smoothed(3)] {
+					let (left, baseline) = (12.25, 24.0 + full_baseline);
+					full.place(&mut fonts, (left, baseline), mask, snap, scale);
+					fast.place_into(
+						&mut fonts,
+						&run.text,
+						&table,
+						(left, baseline),
+						mask,
+						snap,
+						scale,
+						&mut fast_glyphs,
+					);
+
+					// Fast path omits zero-ink spaces; every inked glyph must match
+					// bit-for-bit in key, x, and y.
+					let full_inked: Vec<gfx::GlyphInstance> = full
+						.glyphs
+						.iter()
+						.zip(run.text.as_bytes())
+						.filter(|&(_, &b)| b != b' ')
+						.map(|(&g, _)| g)
+						.collect();
+					assert_eq!(fast_glyphs.len(), full_inked.len());
+					for (a, b) in fast_glyphs.iter().zip(&full_inked) {
+						assert_eq!(a.key, b.key);
+						assert_eq!(a.x.to_bits(), b.x.to_bits());
+						assert_eq!(a.y.to_bits(), b.y.to_bits());
+					}
+				}
+
+				// Vertical relift and scale-mismatch fallback match full shaping.
+				let (left, new_baseline) = (12.25, 60.0 + full_baseline);
+				for test_scale in [scale, scale * 1.5] {
+					full.place(
+						&mut fonts,
+						(left, new_baseline),
+						GlyphMask::Antialiased,
+						snap,
+						test_scale,
+					);
+					fast.place_into(
+						&mut fonts,
+						&run.text,
+						&table,
+						(left, new_baseline),
+						GlyphMask::Antialiased,
+						snap,
+						test_scale,
+						&mut fast_glyphs,
+					);
+					let full_inked_lifted: Vec<gfx::GlyphInstance> = full
+						.glyphs
+						.iter()
+						.zip(run.text.as_bytes())
+						.filter(|&(_, &b)| b != b' ')
+						.map(|(&g, _)| g)
+						.collect();
+					assert_eq!(fast_glyphs.len(), full_inked_lifted.len());
+					for (a, b) in fast_glyphs.iter().zip(&full_inked_lifted) {
+						assert_eq!(a.key, b.key);
+						assert_eq!(a.x.to_bits(), b.x.to_bits());
+						assert_eq!(a.y.to_bits(), b.y.to_bits());
+					}
+				}
+
+				// Skip-ink underline gaps match bit-for-bit across descenders.
+				let mut cache = AsciiCache::default();
+				cache.slots[0] = AsciiSlot::Ready(Box::new(table));
+				let (mut fast_gaps, mut full_gaps) = (Vec::new(), Vec::new());
+				let fast_shaped = ShapedRun::Ascii(fast);
+				let full_shaped = ShapedRun::Full(Box::new(full));
+				ink_gaps(&mut fonts, &fast_shaped, run, &cache, left, (1.0, 3.0), 1.0, &mut fast_gaps);
+				ink_gaps(&mut fonts, &full_shaped, run, &cache, left, (1.0, 3.0), 1.0, &mut full_gaps);
+				assert!(!fast_gaps.is_empty(), "descenders produce skip-ink gaps");
+				assert_eq!(fast_gaps, full_gaps);
+			}
+		}
+
+		// Explicitly enabled ligatures, text-transform, and small-caps disable
+		// the ASCII fast path so full shaping runs instead.
+		let base = TextStyle {
+			families: font_families("\"Ioskeley Mono Term\""),
+			size: f32::from(m.font),
+			line_height: LineHeight::Px(m.h),
+			..TextStyle::default()
+		};
+		// Active `calt` ligature characters in `Ioskeley Mono Term` are
+		// excluded from `fast_mask` under `Ligatures::default()` while allowed
+		// under `Ligatures::NONE`.
+		let default_table = AsciiTable::build(&mut fonts, &base, m, 1.0, 2.0)
+			.expect("Ioskeley Mono Term builds an ASCII table under default ligatures");
+		let none_table = AsciiTable::build(
+			&mut fonts,
+			&TextStyle { ligatures: Ligatures::NONE, ..base.clone() },
+			m,
+			1.0,
+			2.0,
+		)
+		.expect("Ioskeley Mono Term builds an ASCII table under Ligatures::NONE");
+		assert!(!default_table.supports(b"->"));
+		assert!(!default_table.supports(b"=>"));
+		assert!(!default_table.supports(b"!="));
+		assert!(!default_table.supports(b"=="));
+		assert!(default_table.supports(b"fn render frame"));
+		assert!(none_table.supports(b"-> => != == fn render_frame"));
+		assert!(
+			AsciiTable::build(
+				&mut fonts,
+				&TextStyle { ligatures: Ligatures::from_bits(0x01), ..base.clone() },
+				m,
+				1.0,
+				2.0,
+			)
+			.is_none()
+		);
+		assert!(
+			AsciiTable::build(
+				&mut fonts,
+				&TextStyle { transform: text::TextTransform::Uppercase, ..base.clone() },
+				m,
+				1.0,
+				2.0,
+			)
+			.is_none()
+		);
+		assert!(
+			AsciiTable::build(&mut fonts, &TextStyle { small_caps: true, ..base }, m, 1.0, 2.0,)
+				.is_none()
+		);
+	}
+
+	#[test]
+	fn preserve_shaped_keeps_unchanged_prefix_and_suffix_runs() {
+		let m = Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 };
+		let make_run = |col: u16, text: &str, fg: Color, attrs: Attrs| Run {
+			text: text.to_owned(),
+			clusters: Vec::new(),
+			pen: Pen { fg, attrs, ..Pen::default() },
+			link: 0,
+			mark: 0,
+			selected: false,
+			col,
+			cols: u16::try_from(text.len()).unwrap(),
+			multicell: None,
+		};
+		let ascii = |col: u16, cols: u16| {
+			Some(ShapedRun::Ascii(AsciiRun {
+				col,
+				cols,
+				slot: 0,
+				font: 0,
+				size: f32::from(m.font),
+				baseline: 13.0,
+				pitch: m.w,
+				inset: 0.0,
+			}))
+		};
+
+		let mut row = Row::default();
+		let initial = vec![
+			make_run(0, "left", Color::Default, Attrs::EMPTY),
+			make_run(4, "mid", Color::Default, Attrs::EMPTY),
+			make_run(7, "right", Color::Default, Attrs::EMPTY),
+		];
+		row.set(initial);
+		row.shaped = Some(vec![ascii(0, 4), ascii(4, 3), ascii(7, 5)]);
+
+		// Changing only the middle run preserves both prefix and suffix slots.
+		let edited = vec![
+			make_run(0, "left", Color::Default, Attrs::EMPTY),
+			make_run(4, "NEW", Color::Default, Attrs::EMPTY),
+			make_run(7, "right", Color::Default, Attrs::EMPTY),
+		];
+		assert!(row.set(edited));
+		let slots = row.shaped.as_ref().expect("prefix/suffix preserved");
+		assert_eq!(slots.len(), 3);
+		assert!(slots[0].is_some(), "prefix kept");
+		assert!(slots[1].is_none(), "edited middle cleared");
+		assert!(slots[2].is_some(), "suffix kept");
+
+		// Color-only change keeps cached shaping; bold/italic change drops it.
+		row.shaped = Some(vec![ascii(0, 4), ascii(4, 3), ascii(7, 5)]);
+		let recolored = vec![
+			make_run(0, "left", Color::Indexed(2), Attrs::EMPTY),
+			make_run(4, "NEW", Color::Default, Attrs::BOLD),
+			make_run(7, "right", Color::Default, Attrs::EMPTY),
+		];
+		assert!(row.set(recolored));
+		let slots = row.shaped.as_ref().expect("unchanged runs preserved");
+		assert!(slots[0].is_some(), "color-only change keeps shaping");
+		assert!(slots[1].is_none(), "bold change drops shaping");
+		assert!(slots[2].is_some(), "suffix kept");
+
+		// Growing and shrinking the middle range preserves shifted suffix slots.
+		row.shaped = Some(vec![ascii(0, 4), ascii(4, 3), ascii(7, 5)]);
+		let grown = vec![
+			make_run(0, "left", Color::Indexed(2), Attrs::EMPTY),
+			make_run(4, "a", Color::Default, Attrs::EMPTY),
+			make_run(5, "bc", Color::Default, Attrs::EMPTY),
+			make_run(7, "right", Color::Default, Attrs::EMPTY),
+		];
+		assert!(row.set(grown));
+		let slots = row.shaped.as_ref().expect("grown row preserves ends");
+		assert_eq!(slots.len(), 4);
+		assert!(slots[0].is_some());
+		assert!(slots[1].is_none());
+		assert!(slots[2].is_none());
+		assert!(slots[3].is_some());
+
+		row.shaped = Some(vec![ascii(0, 4), ascii(4, 1), ascii(5, 2), ascii(7, 5)]);
+		let shrunk = vec![
+			make_run(0, "left", Color::Indexed(2), Attrs::EMPTY),
+			make_run(7, "right", Color::Default, Attrs::EMPTY),
+		];
+		assert!(row.set(shrunk));
+		let slots = row.shaped.as_ref().expect("shrunk row preserves ends");
+		assert_eq!(slots.len(), 2);
+		assert!(slots[0].is_some());
+		assert!(slots[1].is_some());
+	}
+
+	#[test]
+	fn row_set_and_set_from_into_always_blank_placeholders() {
+		let mut screen = stencil_term::Screen::new(10, 1);
+		screen.feed("a\u{10eeee}\u{305}b".as_bytes());
+		let mut row = Row::default();
+		assert!(row.set(screen.runs(0)));
+		assert!(
+			!row.runs.as_deref().unwrap()[0]
+				.text
+				.contains(PLACEHOLDER_CHAR),
+			"Row::set must always blank placeholder cells"
+		);
+
+		let mut swapped = Row::default();
+		let mut scratch = Vec::new();
+		let source = Source { stamp: screen.row_stamp(0), abs: 0 };
+		assert!(swapped.set_from_into(source, &mut scratch, |out| screen.shown().runs_into(0, out)));
+		assert!(
+			!swapped.runs.as_deref().unwrap()[0]
+				.text
+				.contains(PLACEHOLDER_CHAR),
+			"Row::set_from_into must always blank placeholder cells so Row::source is never poisoned"
+		);
+		assert!(!swapped.set_from_into(source, &mut scratch, |_| panic!("cached source hit")));
+	}
+
+	#[test]
+	fn row_set_from_into_swaps_buffers_and_tracks_changes() {
+		let mut screen = stencil_term::Screen::new(20, 2);
+		screen.feed(b"first row\r\nsecond row");
+		let mut row = Row::default();
+		let mut scratch = Vec::new();
+		let s0 = Source { stamp: screen.row_stamp(0), abs: 0 };
+		assert!(row.set_from_into(s0, &mut scratch, |out| screen.shown().runs_into(0, out)));
+		assert!(!row.set_from_into(s0, &mut scratch, |_| panic!("unchanged stamp must skip read")));
+		assert_eq!(row.runs.as_deref().map(|r| r[0].text.as_str()), Some("first row"));
+
+		let s1 = Source { stamp: screen.row_stamp(1), abs: 1 };
+		assert!(row.set_from_into(s1, &mut scratch, |out| screen.shown().runs_into(1, out)));
+		assert_eq!(row.runs.as_deref().map(|r| r[0].text.as_str()), Some("second row"));
+		// Old row buffer recycled into `scratch`.
+		assert_eq!(scratch.first().map(|r| r.text.as_str()), Some("first row"));
 	}
 }
