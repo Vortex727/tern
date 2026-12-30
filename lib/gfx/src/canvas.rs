@@ -783,34 +783,213 @@ pub struct TargetPool {
 	pub(crate) sense: Option<crate::sense::SenseTarget>,
 }
 
+/// Gutter (texels) around every tile in a [`LayerAtlas`]: keeps bilinear
+/// filtering and edge outsets strictly within transparent texels.
+pub const LAYER_ATLAS_GUTTER: u32 = 2;
+
+/// One horizontal shelf inside a [`LayerAtlas`].
+#[derive(Copy, Clone, Debug)]
+pub struct LayerShelf {
+	/// Top texel y of this shelf (tiles start at `y`).
+	pub y: u32,
+	/// Height of this shelf in texels (excluding the gutter below it).
+	pub h: u32,
+	/// Next free texel x on this shelf (past the previous tile and its gutter).
+	pub x: u32,
+}
+
+/// A shared texture packing small cached layer rasters on horizontal shelves.
+#[derive(Debug)]
+pub struct LayerAtlas {
+	pub target:    Target,
+	/// Shelves allocated so far, top to bottom.
+	pub shelves:   Vec<LayerShelf>,
+	/// Next free texel y for a new shelf (starts at [`LAYER_ATLAS_GUTTER`]).
+	pub next_y:    u32,
+	/// Whether a render pass has already cleared `target` to transparent.
+	pub cleared:   bool,
+	/// Live entries in [`LayerCaches::layer_entries`] pointing at this atlas.
+	pub live:      u32,
+	/// Sum of `w * h` texel area for live entries in this atlas.
+	pub live_area: u64,
+	/// Sum of `w * h` texel area of entries removed or evicted from this atlas.
+	pub dead_area: u64,
+	/// Last frame that rendered or sampled one of its entries.
+	pub used:      u64,
+}
+
+impl LayerAtlas {
+	/// An empty layer atlas backed by `target`, marked used in `used`.
+	pub(crate) const fn new(target: Target, used: u64) -> Self {
+		Self {
+			target,
+			shelves: Vec::new(),
+			next_y: LAYER_ATLAS_GUTTER,
+			cleared: false,
+			live: 0,
+			live_area: 0,
+			dead_area: 0,
+			used,
+		}
+	}
+
+	/// Texel area of a cached tile with extent `ext`.
+	#[inline]
+	pub(crate) const fn tile_area(ext: [u32; 2]) -> u64 {
+		ext[0] as u64 * ext[1] as u64
+	}
+
+	/// Accounts for adding a live entry of extent `ext`.
+	#[inline]
+	pub(crate) const fn add_entry(&mut self, ext: [u32; 2]) {
+		self.live += 1;
+		self.live_area = self.live_area.saturating_add(Self::tile_area(ext));
+	}
+
+	/// Accounts for removing, overwriting, or evicting a live entry of extent
+	/// `ext`.
+	#[inline]
+	pub(crate) const fn release_entry(&mut self, ext: [u32; 2]) {
+		let area = Self::tile_area(ext);
+		self.live = self.live.saturating_sub(1);
+		self.live_area = self.live_area.saturating_sub(area);
+		self.dead_area = self.dead_area.saturating_add(area);
+	}
+
+	/// Whether dead slots from evicted entries dominate this atlas enough to
+	/// justify evicting it so surviving tiles repack cleanly on the next frame.
+	#[inline]
+	pub(crate) const fn is_fragmented(&self) -> bool {
+		let total = self.target.w as u64 * self.target.h as u64;
+		self.next_y >= self.target.h / 2
+			&& self.live_area.saturating_mul(4) < total
+			&& self.dead_area > 0
+			&& self.dead_area.saturating_mul(2) >= self.live_area
+	}
+
+	/// Allocates a `w x h` texel slot separated from every neighbor and atlas
+	/// border by at least [`LAYER_ATLAS_GUTTER`] transparent texels.
+	pub(crate) fn alloc(&mut self, w: u32, h: u32) -> Option<[u32; 2]> {
+		if w == 0 || h == 0 {
+			return None;
+		}
+		let g = LAYER_ATLAS_GUTTER;
+		let aw = self.target.w;
+		let ah = self.target.h;
+		let fits_row = |s: &LayerShelf| {
+			s.h >= h
+				&& s
+					.x
+					.checked_add(w)
+					.and_then(|r| r.checked_add(g))
+					.is_some_and(|r| r <= aw)
+		};
+		let max_tight_h = h.saturating_add(h / 2).max(h.saturating_add(16));
+		if let Some(shelf) = self
+			.shelves
+			.iter_mut()
+			.filter(|s| fits_row(s) && s.h <= max_tight_h)
+			.min_by_key(|s| s.h)
+		{
+			let origin = [shelf.x, shelf.y];
+			shelf.x += w + g;
+			return Some(origin);
+		}
+		if g
+			.checked_add(w)
+			.and_then(|r| r.checked_add(g))
+			.is_some_and(|r| r <= aw)
+			&& self
+				.next_y
+				.checked_add(h)
+				.and_then(|b| b.checked_add(g))
+				.is_some_and(|b| b <= ah)
+		{
+			let y = self.next_y;
+			self.shelves.push(LayerShelf { y, h, x: g + w + g });
+			self.next_y = y + h + g;
+			return Some([g, y]);
+		}
+		if let Some(shelf) = self
+			.shelves
+			.iter_mut()
+			.filter(|s| fits_row(s))
+			.min_by_key(|s| s.h)
+		{
+			let origin = [shelf.x, shelf.y];
+			shelf.x += w + g;
+			return Some(origin);
+		}
+		None
+	}
+}
+
+/// A cached layer raster packed into a [`LayerAtlas`] slot.
+#[derive(Debug)]
+pub struct LayerAtlasEntry {
+	/// Atlas key in [`LayerCaches::layer_atlases`] (`Tex::Cache(atlas)`).
+	pub atlas:    u64,
+	/// Top-left texel origin of the tile inside the atlas texture.
+	pub origin:   [u32; 2],
+	/// Texel rect `[x0, y0, w, h]` of the raster, relative to the texel the
+	/// layer's anchor falls in.
+	pub rect:     [i64; 4],
+	pub scale:    f32,
+	pub offset:   stencil_math::Vec2,
+	/// Minification factor applied after filters (`1.0` for direct rasters).
+	pub factor:   f32,
+	/// Used texel extent `[w, h]` of the tile inside the atlas.
+	pub ext:      [u32; 2],
+	/// Frame that rendered it.
+	pub created:  u64,
+	/// Last frame that sampled it.
+	pub used:     u64,
+	/// Its passes run in planning order (`surfaces.hold == 0`).
+	pub ordered:  bool,
+	/// Every glyph drawn into it found atlas room.
+	pub complete: bool,
+	/// Drawn items `(bounds, hash)` in local px relative to the anchor's texel.
+	pub items:    Vec<(Rect, u64)>,
+	/// Cache entries of nested layers kept alive while this entry is reused.
+	pub nested:   Vec<u64>,
+}
+
 /// Caches that outlive a plan: rasters, backdrop results, path tiles and
 /// prepass glyph placements.
 #[derive(Debug)]
 pub struct LayerCaches {
 	/// Path tile bins of recent plans, reused by paths drawn again, and the
 	/// scratch preparing new ones.
-	pub(crate) path_tiles:       TileCache,
+	pub(crate) path_tiles:        TileCache,
 	/// Two-row headers for the path placements prepared in the shared store.
-	pub(crate) path_memo:        PathMemo,
+	pub(crate) path_memo:         PathMemo,
 	/// Two-frame visible admission queue for small smooth paths entering the
 	/// mono glyph atlas.
-	pub(crate) path_atlas:       PathAtlasQueue,
-	pub(crate) cache:            HashMap<u64, CacheEntry>,
+	pub(crate) path_atlas:        PathAtlasQueue,
+	pub(crate) cache:             HashMap<u64, CacheEntry>,
+	/// Cached small layer rasters packed into shared [`LayerAtlas`] textures.
+	pub(crate) layer_entries:     HashMap<u64, LayerAtlasEntry>,
+	/// Textures holding shelf-packed cached layer rasters (`Tex::Cache`).
+	pub(crate) layer_atlases:     HashMap<u64, LayerAtlas>,
+	/// Creation order of live keys in `layer_atlases` (newest last).
+	pub(crate) layer_atlas_order: Vec<u64>,
+	/// Next layer atlas sequence number (salted before insertion).
+	pub(crate) next_layer_atlas:  u64,
 	/// Cached backdrop-filter results by input key.
-	pub(crate) backdrops:        HashMap<u64, BackdropEntry>,
+	pub(crate) backdrops:         HashMap<u64, BackdropEntry>,
 	/// Textures holding backdrop-filter results, by id (`Tex::Backdrop`).
-	pub(crate) backdrop_atlases: HashMap<u64, BackdropAtlas>,
+	pub(crate) backdrop_atlases:  HashMap<u64, BackdropAtlas>,
 	/// Next backdrop atlas id.
-	pub(crate) next_atlas:       u64,
+	pub(crate) next_atlas:        u64,
 	/// Glyph commands (by content hash) the last prepass placed in full:
 	/// the atlas epoch then and their pages.
-	glyph_cmds:                  HashMap<u64, (u64, PageSet)>,
+	glyph_cmds:                   HashMap<u64, (u64, PageSet)>,
 	/// The map `glyph_cmds` was before the last prepass, emptied: kept for
 	/// its allocation.
-	glyph_scratch:               HashMap<u64, (u64, PageSet)>,
+	glyph_scratch:                HashMap<u64, (u64, PageSet)>,
 	/// What the last prepass derived from a fragment recording, reused
 	/// while the same recording plans again ([`Canvas::prepare_recording`]).
-	prepared:                    Option<Prepared>,
+	prepared:                     Option<Prepared>,
 }
 
 /// The uploaded frame streams and whether the last upload is still held whole.
@@ -1165,16 +1344,20 @@ impl Canvas {
 				sense:        None,
 			},
 			caches:   LayerCaches {
-				path_tiles:       TileCache::default(),
-				path_memo:        PathMemo::default(),
-				path_atlas:       PathAtlasQueue::default(),
-				cache:            HashMap::default(),
-				backdrops:        HashMap::default(),
-				backdrop_atlases: HashMap::default(),
-				next_atlas:       0,
-				glyph_cmds:       HashMap::default(),
-				glyph_scratch:    HashMap::default(),
-				prepared:         None,
+				path_tiles:        TileCache::default(),
+				path_memo:         PathMemo::default(),
+				path_atlas:        PathAtlasQueue::default(),
+				cache:             HashMap::default(),
+				layer_entries:     HashMap::default(),
+				layer_atlases:     HashMap::default(),
+				layer_atlas_order: Vec::new(),
+				next_layer_atlas:  0,
+				backdrops:         HashMap::default(),
+				backdrop_atlases:  HashMap::default(),
+				next_atlas:        0,
+				glyph_cmds:        HashMap::default(),
+				glyph_scratch:     HashMap::default(),
+				prepared:          None,
 			},
 			stream:   UploadState::default(),
 			device:   device.clone(),
@@ -1433,12 +1616,18 @@ impl Canvas {
 	/// full. Between frames.
 	pub(crate) fn drop_rasters(&mut self, frame: u64) {
 		tracing::debug!(
-			layers = self.caches.cache.len(),
+			layers = self.caches.cache.len() + self.caches.layer_entries.len(),
+			layer_atlases = self.caches.layer_atlases.len(),
 			backdrops = self.caches.backdrops.len(),
 			"dropping the layer rasters"
 		);
 		for (_, e) in self.caches.cache.drain() {
 			Self::give_back_to(&mut self.targets.pool, e.target, frame);
+		}
+		self.caches.layer_entries.clear();
+		self.caches.layer_atlas_order.clear();
+		for (_, a) in self.caches.layer_atlases.drain() {
+			Self::give_back_to(&mut self.targets.pool, a.target, frame);
 		}
 		self.caches.backdrops.clear();
 		for (_, a) in self.caches.backdrop_atlases.drain() {
@@ -1455,6 +1644,32 @@ impl Canvas {
 	pub(crate) fn end_frame(&mut self, sh: &Shared, frame: u64, at: Instant) {
 		for (_, e) in self.caches.cache.extract_if(|_, e| e.used < frame) {
 			Self::give_back_to(&mut self.targets.pool, e.target, frame);
+		}
+		for (_, e) in self.caches.layer_entries.extract_if(|_, e| e.used < frame) {
+			if let Some(a) = self.caches.layer_atlases.get_mut(&e.atlas) {
+				a.release_entry(e.ext);
+			}
+		}
+		let mut evicted_live = false;
+		for (_, a) in self
+			.caches
+			.layer_atlases
+			.extract_if(|_, a| a.used < frame || a.live == 0 || a.is_fragmented())
+		{
+			evicted_live |= a.live > 0;
+			Self::give_back_to(&mut self.targets.pool, a.target, frame);
+		}
+		if evicted_live {
+			self
+				.caches
+				.layer_entries
+				.retain(|_, e| self.caches.layer_atlases.contains_key(&e.atlas));
+		}
+		if self.caches.layer_atlas_order.len() != self.caches.layer_atlases.len() {
+			self
+				.caches
+				.layer_atlas_order
+				.retain(|k| self.caches.layer_atlases.contains_key(k));
 		}
 		self.caches.backdrops.retain(|_, e| e.used >= frame);
 		// Every surviving result was sampled this frame, which marked its
@@ -1563,9 +1778,12 @@ impl Canvas {
 				.chain(self.targets.retired.drain(..))
 				.chain(self.targets.pool.drain(..).flatten())
 				.chain(self.caches.cache.drain().map(|(_, e)| e.target))
+				.chain(self.caches.layer_atlases.drain().map(|(_, a)| a.target))
 				.chain(self.caches.backdrop_atlases.drain().map(|(_, a)| a.target)),
 			since,
 		);
+		self.caches.layer_entries.clear();
+		self.caches.layer_atlas_order.clear();
 		self.caches.backdrops.clear();
 		self.targets.shadows.clear();
 		self.targets.shadow_index.clear();
@@ -1596,7 +1814,14 @@ impl Canvas {
 					.chain(&self.targets.retired),
 			),
 			pool:       sum(self.targets.pool.iter().flatten()),
-			cache:      sum(self.caches.cache.values().map(|e| &e.target)),
+			cache:      sum(
+				self
+					.caches
+					.cache
+					.values()
+					.map(|e| &e.target)
+					.chain(self.caches.layer_atlases.values().map(|a| &a.target)),
+			),
 			backdrops:  sum(self.caches.backdrop_atlases.values().map(|a| &a.target)),
 			msaa:       self.targets.shadows.iter().map(|s| s.bytes).sum(),
 			frame_data: self.stream.frame_data.as_ref().map_or(0, |d| d.buf.bytes()),

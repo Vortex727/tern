@@ -208,25 +208,27 @@ impl Uploads {
 		Ok((&*batch, raw, offset))
 	}
 
-	/// Writes `bytes` into `buffer` from `offset` with the next submission.
-	pub(super) fn write_buffer(
-		&mut self,
+	/// Validates a buffer write and performs it directly in shared memory when
+	/// no GPU work or staged batch is active, avoiding `Uploads` locking and an
+	/// Objective-C autorelease pool. Returns `None` when the write must be
+	/// staged.
+	pub(super) fn try_write_buffer_in_place(
 		shared: &Shared,
 		owned: &Buffer,
 		offset: u64,
 		bytes: &[u8],
-	) -> Result<(), Error> {
+	) -> Option<Result<(), Error>> {
 		let buffer = owned.raw();
 		let len = bytes.len() as u64;
 		if offset
 			.checked_add(len)
 			.is_none_or(|end| end > buffer.length() as u64)
 		{
-			return Err(Error::Gpu(stencil_i18n::tr!(
+			return Some(Err(Error::Gpu(stencil_i18n::tr!(
 				"error.a_write_of_bytes_at_past_a_buffer",
 				len = len.to_string(),
 				offset = offset.to_string()
-			)));
+			))));
 		}
 		if owned.in_place(&shared.quiet) {
 			let write = || {
@@ -243,9 +245,63 @@ impl Uploads {
 				}
 			};
 			if shared.quiet.write(write).is_some() {
-				return Ok(());
+				return Some(Ok(()));
 			}
 		}
+		None
+	}
+
+	/// Validates a texture write and performs it directly in shared memory
+	/// (`replaceRegion:`) when no GPU work or staged batch is active, avoiding
+	/// `Uploads` locking and an Objective-C autorelease pool. Returns `None`
+	/// when the write must be staged.
+	pub(super) fn try_write_texture_in_place(
+		shared: &Shared,
+		texture: &Texture,
+		to: &TextureWrite,
+		texels: &[u8],
+	) -> Option<Result<(), Error>> {
+		let [width, height] = to.size;
+		let texel = u64::from(texture.format().texel_bytes());
+		let row = u64::from(width) * texel;
+		let stride = u64::from(to.stride);
+		let read = u64::from(height).saturating_sub(1) * stride + row;
+		if height == 0 || width == 0 || stride < row || (texels.len() as u64) < read {
+			return Some(Err(Error::Gpu(stencil_i18n::tr!(
+				"error.a_texture_write_of_x_at_a_byte",
+				width = width.to_string(),
+				height = height.to_string(),
+				stride = stride.to_string(),
+				detail_4 = texels.len().to_string()
+			))));
+		}
+		if !texture.holds(to.at, to.size, to.layer..to.layer.saturating_add(1), to.mip) {
+			return Some(Err(Error::Gpu(stencil_i18n::tr!(
+				"error.a_texture_write_at_past_the_texture",
+				detail = format!("{:?}", to.at)
+			))));
+		}
+		if texture.replaces(to, &shared.quiet)
+			&& shared.quiet.write(|| texture.replace(to, texels)).is_some()
+		{
+			return Some(Ok(()));
+		}
+		None
+	}
+
+	/// Writes `bytes` into `buffer` from `offset` with the next submission.
+	pub(super) fn write_buffer(
+		&mut self,
+		shared: &Shared,
+		owned: &Buffer,
+		offset: u64,
+		bytes: &[u8],
+	) -> Result<(), Error> {
+		if let Some(result) = Self::try_write_buffer_in_place(shared, owned, offset, bytes) {
+			return result;
+		}
+		let buffer = owned.raw();
+		let len = bytes.len() as u64;
 		let (batch, chunk, at) =
 			self.stage(shared, len, 4, |staged| staged.copy_from_slice(bytes))?;
 		// SAFETY: `at..at + len` of the chunk holds the bytes, and
@@ -273,6 +329,9 @@ impl Uploads {
 		to: &TextureWrite,
 		texels: &[u8],
 	) -> Result<(), Error> {
+		if let Some(result) = Self::try_write_texture_in_place(shared, texture, to, texels) {
+			return result;
+		}
 		let [width, height] = to.size;
 		let texel = u64::from(texture.format().texel_bytes());
 		let row = u64::from(width) * texel;
@@ -281,29 +340,6 @@ impl Uploads {
 		let pitch = row.next_multiple_of(4);
 		let len = pitch * u64::from(height);
 		let stride = u64::from(to.stride);
-		// Every row it reads lies in `texels`, every texel it writes in the
-		// texture.
-		let read = u64::from(height).saturating_sub(1) * stride + row;
-		if height == 0 || width == 0 || stride < row || (texels.len() as u64) < read {
-			return Err(Error::Gpu(stencil_i18n::tr!(
-				"error.a_texture_write_of_x_at_a_byte",
-				width = width.to_string(),
-				height = height.to_string(),
-				stride = stride.to_string(),
-				detail_4 = texels.len().to_string()
-			)));
-		}
-		if !texture.holds(to.at, to.size, to.layer..to.layer.saturating_add(1), to.mip) {
-			return Err(Error::Gpu(stencil_i18n::tr!(
-				"error.a_texture_write_at_past_the_texture",
-				detail = format!("{:?}", to.at)
-			)));
-		}
-		if texture.replaces(to, &shared.quiet)
-			&& shared.quiet.write(|| texture.replace(to, texels)).is_some()
-		{
-			return Ok(());
-		}
 		let (batch, chunk, at) = self.stage(shared, len, texel.max(4), |staged| {
 			if stride == pitch && texels.len() as u64 >= len {
 				staged.copy_from_slice(&texels[..len as usize]);

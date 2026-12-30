@@ -363,6 +363,16 @@ impl<A: Pairable, B: Pairable> Device<Either<A, B>> for EitherDevice<A::Device, 
 		each!(&self.raw, device => device.texture(desc).map(Either::A), device.texture(desc).map(Either::B))
 	}
 
+	fn cpu_texture(
+		&self,
+		desc: &TextureDesc<'_>,
+		texels: &[u8],
+	) -> Result<Option<Either<A::Texture, B::Texture>>, Error> {
+		each!(&self.raw, device =>
+			device.cpu_texture(desc, texels).map(|opt| opt.map(Either::A)),
+			device.cpu_texture(desc, texels).map(|opt| opt.map(Either::B)))
+	}
+
 	fn sampler(&self, desc: &SamplerDesc<'_>) -> Result<Either<A::Sampler, B::Sampler>, Error> {
 		each!(&self.raw, device => device.sampler(desc).map(Either::A), device.sampler(desc).map(Either::B))
 	}

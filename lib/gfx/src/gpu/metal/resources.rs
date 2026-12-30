@@ -348,6 +348,92 @@ pub(super) fn texture(shared: &Shared, desc: &TextureDesc<'_>) -> Result<Texture
 	})
 }
 
+/// A texture initialized directly on the CPU with tightly packed mip-0
+/// `texels` before any GPU command buffer can reference it, bypassing
+/// [`Quiet`] and [`Uploads`]. Returns `Ok(None)` when the device does not
+/// support shared CPU-written textures or `desc` is ineligible.
+pub(super) fn cpu_texture(
+	shared: &Shared,
+	desc: &TextureDesc<'_>,
+	texels: &[u8],
+) -> Result<Option<Texture>, Error> {
+	if !shared.cpu_textures
+		|| desc.uses.contains(Uses::TARGET)
+		|| desc.uses.contains(Uses::TRANSIENT)
+		|| desc.layers.is_some()
+		|| desc.mips != 1
+		|| desc.samples != 1
+		|| desc.format.is_depth()
+		|| desc.size[0] >= MAX_REPLACE_STRIDE
+	{
+		return Ok(None);
+	}
+	let [width, height] = desc.size;
+	let row = width as usize * desc.format.texel_bytes() as usize;
+	if row.checked_mul(height as usize) != Some(texels.len()) {
+		return Err(Error::Gpu(format!(
+			"cpu texture {}: {} bytes for {}x{} {:?}",
+			desc.label,
+			texels.len(),
+			width,
+			height,
+			desc.format
+		)));
+	}
+	let raw_desc = MTLTextureDescriptor::new();
+	raw_desc.setTextureType(MTLTextureType::Type2D);
+	raw_desc.setPixelFormat(texel(desc.format));
+	// SAFETY: the front keeps sizes within the device's caps and above zero.
+	unsafe {
+		raw_desc.setWidth(width as usize);
+		raw_desc.setHeight(height as usize);
+		raw_desc.setArrayLength(1);
+		raw_desc.setMipmapLevelCount(1);
+		raw_desc.setSampleCount(1);
+	}
+	let mut usage = MTLTextureUsage::Unknown;
+	if desc.uses.contains(Uses::SAMPLED) {
+		usage |= MTLTextureUsage::ShaderRead;
+	}
+	raw_desc.setUsage(usage);
+	raw_desc.setStorageMode(MTLStorageMode::Shared);
+	let raw = shared
+		.raw
+		.newTextureWithDescriptor(&raw_desc)
+		.ok_or_else(|| {
+			Error::OutOfMemory(stencil_i18n::tr!(
+				"error.texture_x",
+				detail = desc.label.to_string(),
+				width = width.to_string(),
+				height = height.to_string(),
+				detail_4 = format!("{:?}", desc.format)
+			))
+		})?;
+	if let Some(label) = super::label(desc.label) {
+		raw.setLabel(Some(&label));
+	}
+	let texture = Texture {
+		raw:          Obj(raw),
+		format:       desc.format,
+		size:         desc.size,
+		layers:       1,
+		mips:         1,
+		owner:        desc
+			.uses
+			.contains(Uses::COPY_DST)
+			.then(|| Arc::clone(&shared.quiet)),
+		cpu_readable: false,
+	};
+	// Freshly allocated: no GPU command buffer can reference `texture` yet,
+	// so populating its shared storage directly via `replaceRegion:` is safe
+	// even while other frames are in flight (`Quiet` busy).
+	texture.replace(
+		&TextureWrite { at: [0, 0], size: desc.size, layer: 0, mip: 0, stride: row as u32 },
+		texels,
+	);
+	Ok(Some(texture))
+}
+
 /// A sampled texture of `size` [`Format::Bgra8`] texels that are
 /// `surface`'s, which it reads in place: Metal writes nothing to it here.
 /// The surface's storage on Apple GPUs, which share memory with the CPU;

@@ -65,6 +65,15 @@ use crate::{
 /// compositing from, and frames being drawn or waiting to show.
 const COUNT: usize = 5;
 
+/// Surfaces kept in the pool once burst surfaces have sat idle: one on screen
+/// and one ready backbuffer so the first frame after idle allocates nothing.
+const IDLE_KEEP: usize = 2;
+
+/// Seconds a free, non-front surface sits unused before [`State::trim`] frees
+/// it back toward [`IDLE_KEEP`], preventing steady 120–165 Hz bursts from
+/// thrashing allocations while reclaiming unused swapchain memory when idle.
+const IDLE_AGE: f64 = 2.0;
+
 /// One `IOSurface` and the Metal texture rendering into it.
 struct Slot {
 	surface: CFRetained<IOSurfaceRef>,
@@ -96,10 +105,16 @@ struct Watch {
 #[expect(clippy::non_send_fields_in_send_ty, reason = "see the safety comment")]
 unsafe impl Send for Watch {}
 
+/// A pooled surface and when it was last leased (`CACurrentMediaTime` seconds).
+struct Entry {
+	slot:      Arc<Slot>,
+	last_used: f64,
+}
+
 #[derive(Default)]
 struct State {
 	/// The surfaces of the current size.
-	slots:     Vec<Arc<Slot>>,
+	slots:     Vec<Entry>,
 	/// The surface last published: never written while it shows.
 	front:     Option<Arc<Slot>>,
 	size:      [u32; 2],
@@ -119,17 +134,43 @@ struct State {
 }
 
 impl State {
+	/// Whether `slot` is held by no frame, not on screen and not read by the
+	/// window server.
+	fn is_free(slot: &Arc<Slot>, front: Option<&Arc<Slot>>) -> bool {
+		!slot.leased.load(Ordering::Acquire)
+			&& front.is_none_or(|front| !Arc::ptr_eq(front, slot))
+			&& !slot.surface.is_in_use()
+	}
+
 	/// A surface no frame holds, not on screen and not read by the window
 	/// server.
-	fn free(&self) -> Option<&Arc<Slot>> {
-		self.slots.iter().find(|slot| {
-			!slot.leased.load(Ordering::Acquire)
-				&& self
-					.front
-					.as_ref()
-					.is_none_or(|front| !Arc::ptr_eq(front, slot))
-				&& !slot.surface.is_in_use()
-		})
+	fn free(&mut self) -> Option<&mut Entry> {
+		let front = self.front.as_ref();
+		self
+			.slots
+			.iter_mut()
+			.find(|entry| Self::is_free(&entry.slot, front))
+	}
+
+	/// Frees free, non-front surfaces above [`IDLE_KEEP`] that have been
+	/// unused for at least [`IDLE_AGE`] seconds as of `now`.
+	fn trim(&mut self, now: f64) {
+		if self.slots.len() <= IDLE_KEEP {
+			return;
+		}
+		let mut excess = self.slots.len() - IDLE_KEEP;
+		let front = self.front.as_ref();
+		let before = self.slots.len();
+		self.slots.retain(|entry| {
+			if excess > 0 && now - entry.last_used >= IDLE_AGE && Self::is_free(&entry.slot, front) {
+				excess -= 1;
+				return false;
+			}
+			true
+		});
+		if self.slots.len() < before {
+			tracing::debug!(from = before, to = self.slots.len(), "trimmed idle IOSurface pool");
+		}
 	}
 }
 
@@ -235,7 +276,12 @@ impl Pool {
 	/// Whether a frame could lease a surface now.
 	pub(super) fn available(&self) -> bool {
 		let state = self.state.lock();
-		state.slots.len() < COUNT || state.free().is_some()
+		let front = state.front.as_ref();
+		state.slots.len() < COUNT
+			|| state
+				.slots
+				.iter()
+				.any(|entry| State::is_free(&entry.slot, front))
 	}
 
 	/// The window's presentation measurements.
@@ -250,26 +296,26 @@ impl Pool {
 	/// [`Error::OutOfMemory`] or [`Error::CreateSurface`]: the surface or
 	/// its texture could not be made.
 	pub(super) fn lease(self: &Arc<Self>, shared: &Shared) -> Result<Option<Lease>, Error> {
+		let now = CACurrentMediaTime();
 		let mut state = self.state.lock();
-		let slot = match state.free() {
-			Some(slot) => Arc::clone(slot),
-			None if state.slots.len() < COUNT => {
-				let slot = Arc::new(make(shared, state.size)?);
-				state.slots.push(Arc::clone(&slot));
-				tracing::debug!(size = ?state.size, slots = state.slots.len(),
-					"allocated sRGB IOSurface");
-				slot
-			},
-			None => return Ok(None),
+		state.trim(now);
+		let slot = if let Some(entry) = state.free() {
+			entry.last_used = now;
+			Arc::clone(&entry.slot)
+		} else if state.slots.len() < COUNT {
+			let slot = Arc::new(make(shared, state.size)?);
+			state
+				.slots
+				.push(Entry { slot: Arc::clone(&slot), last_used: now });
+			tracing::debug!(size = ?state.size, slots = state.slots.len(),
+				"allocated sRGB IOSurface");
+			slot
+		} else {
+			return Ok(None);
 		};
 		slot.leased.store(true, Ordering::Release);
 		state.leased += 1;
-		Ok(Some(Lease {
-			slot,
-			pool: Arc::clone(self),
-			order: state.leased,
-			at: CACurrentMediaTime(),
-		}))
+		Ok(Some(Lease { slot, pool: Arc::clone(self), order: state.leased, at: now }))
 	}
 
 	/// Shows `lease`'s frame unless a later frame showed already. `nested`:
@@ -336,6 +382,7 @@ impl Pool {
 	/// after it. The window calls it once per refresh.
 	pub(super) fn observe(&self, vsync: f64) {
 		let mut state = self.state.lock();
+		state.trim(vsync);
 		let published = state.published;
 		if state.watched.is_empty() {
 			state.settled = published;
@@ -715,5 +762,43 @@ mod tests {
 		let again = pool.lease(&shared).unwrap().expect("a returned surface");
 		let front = pool.state.lock().front.clone().unwrap();
 		assert!(!Arc::ptr_eq(&again.slot, &front));
+	}
+
+	#[test]
+	fn excess_idle_surfaces_trim_down_to_idle_keep_without_dropping_front() {
+		let (pool, shared) = pool();
+		let mut leases: Vec<Lease> = (0..COUNT)
+			.map(|_| pool.lease(&shared).unwrap().unwrap())
+			.collect();
+		assert_eq!(pool.state.lock().slots.len(), COUNT);
+		let now = leases.last().unwrap().at;
+		leases.remove(0).publish_nested();
+		drop(leases);
+
+		// Before IDLE_AGE elapses, burst surfaces stay allocated for 120–165 Hz.
+		pool.observe(now + IDLE_AGE * 0.5);
+		assert_eq!(pool.state.lock().slots.len(), COUNT);
+
+		// Once IDLE_AGE has elapsed, excess free surfaces trim down to IDLE_KEEP
+		// while preserving front and one ready backbuffer.
+		pool.observe(now + IDLE_AGE + 1.0);
+		let front = {
+			let state = pool.state.lock();
+			assert_eq!(state.slots.len(), IDLE_KEEP);
+			let front = state.front.clone().expect("front remains");
+			assert!(
+				state
+					.slots
+					.iter()
+					.any(|entry| Arc::ptr_eq(&entry.slot, &front)),
+				"front surface is never trimmed"
+			);
+			front
+		};
+
+		// Next frame reuses the kept backbuffer without growing the pool.
+		let next = pool.lease(&shared).unwrap().expect("backbuffer ready");
+		assert!(!Arc::ptr_eq(&next.slot, &front));
+		assert_eq!(pool.state.lock().slots.len(), IDLE_KEEP);
 	}
 }

@@ -163,6 +163,20 @@ pub trait Device<B: Backend>: Threaded + Debug + 'static {
 	/// A texture of undefined contents.
 	fn texture(&self, desc: &TextureDesc<'_>) -> Result<B::Texture, Error>;
 
+	/// A texture initialized directly on the CPU with tightly packed mip-0
+	/// `texels` (single-sample, non-array, non-depth, non-target), avoiding
+	/// GPU upload staging and in-flight synchronization.
+	///
+	/// Returns `Ok(None)` where the backend or device cannot populate a fresh
+	/// texture directly from the CPU.
+	fn cpu_texture(
+		&self,
+		_desc: &TextureDesc<'_>,
+		_texels: &[u8],
+	) -> Result<Option<B::Texture>, Error> {
+		Ok(None)
+	}
+
 	/// A sampler.
 	fn sampler(&self, desc: &SamplerDesc<'_>) -> Result<B::Sampler, Error>;
 

@@ -6,9 +6,48 @@ use super::{
 	effects::{Read, Seed},
 	*,
 };
+use crate::canvas::{LAYER_ATLAS_GUTTER, LayerAtlas, LayerAtlasEntry};
 
 /// Mixed into a seeded raster's backdrop key for the seed's item hash.
 const SEED_ITEM: u64 = 0x5eed_0f6c_a55e_ed00;
+/// Salted into sequential layer-atlas ids so atlas keys live in a distinct
+/// key space from layer content hashes in [`Tex::Cache`].
+const LAYER_ATLAS_SALT: u64 = 0xa71a_5ca1_e000_0001;
+/// Largest width or height (texels) of a cached layer raster packed into a
+/// shared [`LayerAtlas`].
+const LAYER_ATLAS_MAX_SIDE: u32 = 256;
+/// Preferred width and height (texels) of the first shared [`LayerAtlas`]
+/// texture (4 MiB at RGBA8).
+const LAYER_ATLAS_FIRST_DIM: u32 = 1024;
+/// Preferred width and height (texels) of subsequent shared [`LayerAtlas`]
+/// textures (16 MiB at RGBA8).
+const LAYER_ATLAS_DIM: u32 = 2048;
+/// Maximum number of concurrent [`LayerAtlas`] textures per canvas.
+const MAX_LAYER_ATLASES: usize = 4;
+
+/// Where a cached layer hit resolved.
+#[derive(Copy, Clone)]
+enum CacheHit {
+	Standalone,
+	Atlas { atlas: u64, origin: [u32; 2] },
+}
+
+/// Whether `m` (2D transform on `z = 0`) is a conformal affine transform
+/// (translation, rotation, reflection, or uniform scale), where isotropic
+/// shape edge coverage matches per-axis `comp_source_cov`.
+fn uniform_2d_transform(m: &Mat4) -> bool {
+	if m.x_axis.w != 0.0 || m.y_axis.w != 0.0 || (m.w_axis.w - 1.0).abs() > 1e-6 {
+		return false;
+	}
+	let lx2 = m.x_axis.x * m.x_axis.x + m.x_axis.y * m.x_axis.y;
+	let ly2 = m.y_axis.x * m.y_axis.x + m.y_axis.y * m.y_axis.y;
+	let dot = m.x_axis.x * m.y_axis.x + m.x_axis.y * m.y_axis.y;
+	let max_l2 = lx2.max(ly2);
+	max_l2 > 0.0
+		&& max_l2.is_finite()
+		&& (lx2 - ly2).abs() <= 1e-4 * max_l2
+		&& dot.abs() <= 1e-4 * max_l2
+}
 
 impl Canvas {
 	/// Plans `layer`, the command before `cursor`, into `parent`; `top`
@@ -183,20 +222,48 @@ impl Canvas {
 			// window onto the same layer is another raster.
 			key = mix(key, hash_of(&shift(need, [-grid[0], -grid[1]]).map(|v| v as u64)));
 		}
-		let hit = !through
-			&& seed.as_ref().is_none_or(|s| s.complete)
-			&& self.caches.cache.get(&key).is_some_and(|e| {
-				(e.created < frame || e.ordered)
-					&& e.scale == scale
-					&& e.offset.map(step) == Vec2::from([fx, fy].map(step))
-					// A producer-chosen grid is exact: two of them a step
-					// apart (a raster held while moving and the one it
-					// settles on) are told apart.
-					&& (layer.raster_offset.is_none() || e.offset == Vec2::new(fx, fy))
-					&& e.factor == factor
-					&& e.complete
-					&& contains(shift(e.rect, grid), need)
-			});
+		let can_composite_atlas = !clears_transparent
+			&& (layer.vibrancy.is_none() || backdrop.is_none())
+			&& uniform_2d_transform(&m);
+		let cache_hit = if !through && seed.as_ref().is_none_or(|s| s.complete) {
+			let atlas_hit = can_composite_atlas
+				.then(|| self.caches.layer_entries.get(&key))
+				.flatten()
+				.filter(|e| {
+					(e.created < frame || e.ordered)
+						&& e.scale == scale
+						&& e.offset.map(step) == Vec2::from([fx, fy].map(step))
+						// A producer-chosen grid is exact: two of them a step
+						// apart (a raster held while moving and the one it
+						// settles on) are told apart.
+						&& (layer.raster_offset.is_none() || e.offset == Vec2::new(fx, fy))
+						&& e.factor == factor
+						&& e.complete
+						&& contains(shift(e.rect, grid), need)
+						&& parent.target != Tex::Cache(e.atlas)
+						&& self.caches.layer_atlases.contains_key(&e.atlas)
+				})
+				.map(|e| CacheHit::Atlas { atlas: e.atlas, origin: e.origin });
+			atlas_hit.or_else(|| {
+				self
+					.caches
+					.cache
+					.get(&key)
+					.is_some_and(|e| {
+						(e.created < frame || e.ordered)
+							&& e.scale == scale
+							&& e.offset.map(step) == Vec2::from([fx, fy].map(step))
+							&& (layer.raster_offset.is_none() || e.offset == Vec2::new(fx, fy))
+							&& e.factor == factor
+							&& e.complete
+							&& contains(shift(e.rect, grid), need)
+					})
+					.then_some(CacheHit::Standalone)
+			})
+		} else {
+			None
+		};
+		let hit = cache_hit.is_some();
 		// A group whose content changed in the plan before too (a list
 		// scrolled by what it holds, text streaming in) would get a new
 		// raster plan after plan and reuse none: it draws straight into the
@@ -237,199 +304,311 @@ impl Canvas {
 		}
 		// Where the layer's drawn items are read from: its cache entry, or
 		// the planning scratch of its depth.
-		let (out, rect, [uw, uh], items_at, layer_complete) = if hit {
-			self.keep(sh, key);
-			let e = &self.caches.cache[&key];
-			let found = (Tex::Cache(key), shift(e.rect, grid), e.ext, None, true);
-			*cursor = self.damage.hashes.end[at];
-			found
-		} else {
-			// A key already rendered or sampled this frame (the same content on
-			// two layers) keeps its raster: replacing it would retarget every
-			// planned reference to `Tex::Cache(key)`.
-			let cacheable =
-				!through && settled && self.caches.cache.get(&key).is_none_or(|e| e.used < frame);
-			// Cached rasters cover more than is visible so small pans and
-			// scrolls keep hitting.
-			let rect = if cacheable && !inline {
-				expand(need, geom.full, max)
-			} else {
-				need
-			};
-			let (w, h) = (rect[2] as u32, rect[3] as u32);
-			let origin = origin_of(rect);
-			let rel = shift(rect, [-grid[0], -grid[1]]);
-			// A see-through layer's passes run inside the parent's pass stream
-			// (after the parent's content so far), so backdrops inside can read
-			// the ancestors' content; a seeded one's, after its backdrop. Hold
-			// before `insert_cache` so a seeded cache entry stays `ordered =
-			// false`.
-			let saved = inline.then(|| {
-				self.surfaces.hold += 1;
-				std::mem::take(&mut self.bufs.ops)
-			});
-			let direct = cacheable && unfiltered && factor == 1.0;
-			let target = if direct {
-				self.insert_cache(sh, cx.device, key, rel, scale, Vec2::new(fx, fy), factor, [w, h]);
-				Tex::Cache(key)
-			} else {
-				Tex::Pool(self.acquire(sh, cx.device, w, h))
-			};
-			// The surface plans relative to `base`, near its raster.
-			let base = rebase(origin);
-			let from_base = Mat4::from_translation(base.extend(0.0));
-			self.surfaces.chain.push(ChainSurf {
-				target,
-				origin: origin - base,
-				extent: [w, h],
-				scale,
-				// As it composites (snapped): backdrops inside read where it shows.
-				to_parent: m * from_base,
-				see_through: through,
-				anchor: anchor - base,
-			});
-			let depth = self.surfaces.chain.len() - 1;
-			if self.surfaces.items.len() <= depth {
-				self.surfaces.items.resize_with(depth + 1, Vec::new);
-			}
-			self.surfaces.items[depth].clear();
-			if self.surfaces.nested.len() <= depth {
-				self.surfaces.nested.resize_with(depth + 1, Vec::new);
-			}
-			self.surfaces.nested[depth].clear();
-			self.surfaces.read_mid.truncate(depth);
-			self.surfaces.read_mid.resize(depth + 1, false);
-			let missing = self.bufs.missing;
-			let mut surf =
-				self.new_surf(sh, target, origin - base, [w, h], scale, PremulRgba::default(), depth);
-			surf.glyph_scale = glyph_scale;
-			surf.phase = Vec2::new(fx, fy);
-			surf.through = through;
-			surf.anchor = anchor - base;
-			surf.offset = -base;
-			// A graph's raster may extend past the layer's source bounds.
-			// That extra area holds intermediate/output texels, not foreground
-			// ink.
-			if geom.graph_output.is_some()
-				&& layer
-					.clip
-					.as_ref()
-					.is_none_or(|(r, _)| !layer.bounds.contains_rect(r))
-			{
-				self.push_clip(&mut surf, layer.bounds - base, Radii::ZERO);
-			}
-			if let Some((r, radii)) = &layer.clip {
-				self.push_clip(&mut surf, *r - base, *radii);
-			}
-			if let Some(shape) = &layer.shape {
-				self.push_shape_clip(&mut surf, shape);
-			}
-			if let Some(seed) = &seed {
-				let comp = Comp {
-					m: Mat4::from_translation((-base).extend(0.0)),
-					params: [1.0, 0.0, surf.packed_clip(), seed.comp.params[3]],
-					..seed.comp
+		let (out, atlas_origin, rect, [uw, uh], items_at, layer_complete, cached) =
+			if let Some(cache_hit) = cache_hit {
+				self.keep(sh, key);
+				let found = match cache_hit {
+					CacheHit::Standalone => {
+						let e = &self.caches.cache[&key];
+						(Tex::Cache(key), None, shift(e.rect, grid), e.ext, None, true, true)
+					},
+					CacheHit::Atlas { atlas, origin } => {
+						let e = &self.caches.layer_entries[&key];
+						(Tex::Cache(atlas), Some(origin), shift(e.rect, grid), e.ext, None, true, true)
+					},
 				};
-				Self::place_seed(parent, seed, self.bufs.comps.len());
-				self.push_comp(&mut surf, comp, Pipe::Comp(BlendMode::Normal), seed.tex);
-				self.finish_item(sh, &mut surf, mix(seed.key, SEED_ITEM));
-			}
-			self.plan_cmds(cx, sh, cursor, &mut surf, false);
-			self.flush_backdrops(cx, sh, &mut surf);
-			// A culled or backdrop-only foreground would just clear its
-			// raster to transparent. Some filters and compositing operators
-			// can still use that transparent foreground to affect the parent.
-			let empty = unfiltered && !clears_transparent && surf.segs.is_empty();
-			if !empty {
-				self.emit(surf);
-			}
-			self.surfaces.chain.pop();
-			if let Some(saved) = saved {
-				let mine = std::mem::replace(&mut self.bufs.ops, saved);
-				if !mine.is_empty() {
-					parent.segs.push(Seg::Ops(mine));
-				}
-				self.surfaces.hold -= 1;
-			}
-			if empty {
-				if direct {
-					if let Some(entry) = self.caches.cache.remove(&key) {
-						self.give_back(entry.target, frame);
-					}
+				*cursor = self.damage.hashes.end[at];
+				found
+			} else {
+				// A key already rendered or sampled this frame (the same content on
+				// two layers) keeps its raster: replacing it would retarget every
+				// planned reference to `Tex::Cache(key)`.
+				let cacheable = !through
+					&& settled
+					&& self.caches.cache.get(&key).is_none_or(|e| e.used < frame)
+					&& self
+						.caches
+						.layer_entries
+						.get(&key)
+						.is_none_or(|e| e.used < frame);
+				// Cached rasters cover more than is visible so small pans and
+				// scrolls keep hitting.
+				let rect = if cacheable && !inline {
+					expand(need, geom.full, max)
 				} else {
+					need
+				};
+				let (w, h) = (rect[2] as u32, rect[3] as u32);
+				let origin = origin_of(rect);
+				let rel = shift(rect, [-grid[0], -grid[1]]);
+				// A see-through layer's passes run inside the parent's pass stream
+				// (after the parent's content so far), so backdrops inside can read
+				// the ancestors' content; a seeded one's, after its backdrop. Hold
+				// before `insert_cache` so a seeded cache entry stays `ordered =
+				// false`.
+				let saved = inline.then(|| {
+					self.surfaces.hold += 1;
+					std::mem::take(&mut self.bufs.ops)
+				});
+				let direct = cacheable && unfiltered && factor == 1.0;
+				let can_atlas = direct
+					&& !inline
+					&& !restless
+					&& self.surfaces.hold == 0
+					&& sh.pipes.passes().samples == 1
+					&& can_composite_atlas
+					&& !self.damage.hashes.backdrop_below[at]
+					&& w > 0
+					&& h > 0
+					&& w <= LAYER_ATLAS_MAX_SIDE
+					&& h <= LAYER_ATLAS_MAX_SIDE
+					&& sh.max_dim >= LAYER_ATLAS_MAX_SIDE + 2 * LAYER_ATLAS_GUTTER;
+				let (target, atlas_slot) = if can_atlas {
+					if let Some((atlas_id, slot_origin)) = self.insert_atlas_cache(
+						sh,
+						cx.device,
+						key,
+						rel,
+						scale,
+						Vec2::new(fx, fy),
+						factor,
+						[w, h],
+					) {
+						(Tex::Cache(atlas_id), Some((atlas_id, slot_origin)))
+					} else {
+						self.insert_cache(sh, cx.device, key, rel, scale, Vec2::new(fx, fy), factor, [
+							w, h,
+						]);
+						(Tex::Cache(key), None)
+					}
+				} else if direct {
+					self.insert_cache(sh, cx.device, key, rel, scale, Vec2::new(fx, fy), factor, [w, h]);
+					(Tex::Cache(key), None)
+				} else {
+					(Tex::Pool(self.acquire(sh, cx.device, w, h)), None)
+				};
+				// The surface plans relative to `base`, near its raster.
+				let base = rebase(origin);
+				let from_base = Mat4::from_translation(base.extend(0.0));
+				let tile_origin = origin - base;
+				let tile_bounds =
+					Rect::from_origin_size(tile_origin, Size::new(w as f32, h as f32) / scale);
+				let (surf_origin, surf_extent) = if let Some((_, [ox, oy])) = atlas_slot {
+					(tile_origin - Vec2::new(ox as f32, oy as f32) / scale, self.dims_of(target))
+				} else {
+					(tile_origin, [w, h])
+				};
+				self.surfaces.chain.push(ChainSurf {
+					target,
+					origin: surf_origin,
+					extent: surf_extent,
+					scale,
+					// As it composites (snapped): backdrops inside read where it
+					// shows.
+					to_parent: m * from_base,
+					see_through: through,
+					anchor: anchor - base,
+				});
+				let depth = self.surfaces.chain.len() - 1;
+				if self.surfaces.items.len() <= depth {
+					self.surfaces.items.resize_with(depth + 1, Vec::new);
+				}
+				self.surfaces.items[depth].clear();
+				if self.surfaces.nested.len() <= depth {
+					self.surfaces.nested.resize_with(depth + 1, Vec::new);
+				}
+				self.surfaces.nested[depth].clear();
+				self.surfaces.read_mid.truncate(depth);
+				self.surfaces.read_mid.resize(depth + 1, false);
+				let missing = self.bufs.missing;
+				let mut surf = self.new_surf(
+					sh,
+					target,
+					surf_origin,
+					surf_extent,
+					scale,
+					PremulRgba::default(),
+					depth,
+				);
+				if atlas_slot.is_some() {
+					// Keep every draw strictly inside the tile's texels so its
+					// transparent gutter and neighboring tiles stay untouched.
+					surf.bounds = tile_bounds;
+					self.push_clip(&mut surf, tile_bounds, Radii::ZERO);
+				}
+				surf.glyph_scale = glyph_scale;
+				surf.phase = Vec2::new(fx, fy);
+				surf.through = through;
+				surf.anchor = anchor - base;
+				surf.offset = -base;
+				// A graph's raster may extend past the layer's source bounds.
+				// That extra area holds intermediate/output texels, not foreground
+				// ink.
+				if geom.graph_output.is_some()
+					&& layer
+						.clip
+						.as_ref()
+						.is_none_or(|(r, _)| !layer.bounds.contains_rect(r))
+				{
+					self.push_clip(&mut surf, layer.bounds - base, Radii::ZERO);
+				}
+				if let Some((r, radii)) = &layer.clip {
+					self.push_clip(&mut surf, *r - base, *radii);
+				}
+				if let Some(shape) = &layer.shape {
+					self.push_shape_clip(&mut surf, shape);
+				}
+				if let Some(seed) = &seed {
+					let comp = Comp {
+						m: Mat4::from_translation((-base).extend(0.0)),
+						params: [1.0, 0.0, surf.packed_clip(), seed.comp.params[3]],
+						..seed.comp
+					};
+					Self::place_seed(parent, seed, self.bufs.comps.len());
+					self.push_comp(&mut surf, comp, Pipe::Comp(BlendMode::Normal), seed.tex);
+					self.finish_item(sh, &mut surf, mix(seed.key, SEED_ITEM));
+				}
+				self.plan_cmds(cx, sh, cursor, &mut surf, false);
+				self.flush_backdrops(cx, sh, &mut surf);
+				// A culled or backdrop-only foreground would just clear its
+				// raster to transparent. Some filters and compositing operators
+				// can still use that transparent foreground to affect the parent.
+				let empty = unfiltered && !clears_transparent && surf.segs.is_empty();
+				if !empty {
+					let ops_before = self.bufs.ops.len();
+					self.emit(surf);
+					if let Some((atlas_id, _)) = atlas_slot {
+						let already_cleared = self
+							.caches
+							.layer_atlases
+							.get_mut(&atlas_id)
+							.is_some_and(|a| std::mem::replace(&mut a.cleared, true));
+						if already_cleared {
+							// Never clear an atlas that already holds earlier tiles:
+							// its initial clear left every newly allocated slot and
+							// its gutter transparent.
+							let mut i = ops_before;
+							while i < self.bufs.ops.len() {
+								if let Op::Pass { target: pass_target, clear, draws, .. } =
+									&mut self.bufs.ops[i]
+									&& *pass_target == Tex::Cache(atlas_id)
+								{
+									*clear = None;
+									if draws.is_empty() {
+										self.bufs.ops.remove(i);
+										continue;
+									}
+								}
+								i += 1;
+							}
+						}
+					}
+				}
+				self.surfaces.chain.pop();
+				if let Some(saved) = saved {
+					let mine = std::mem::replace(&mut self.bufs.ops, saved);
+					if !mine.is_empty() {
+						parent.segs.push(Seg::Ops(mine));
+					}
+					self.surfaces.hold -= 1;
+				}
+				if empty {
+					if atlas_slot.is_some() {
+						self.remove_atlas_entry(key, frame);
+					} else if direct {
+						if let Some(entry) = self.caches.cache.remove(&key) {
+							self.give_back(entry.target, frame);
+						}
+					} else {
+						self.release(target);
+					}
+					// Vibrant ink with nothing drawn shows nothing.
+					if let Some((shape, radii)) =
+						backdrop.filter(|_| seed.is_none() && layer.vibrancy.is_none())
+					{
+						let read = Read::Composite;
+						self.plan_backdrop(cx, sh, parent, layer, &m, shape, radii, opacity, read);
+					}
+					return;
+				}
+				let mut ops = Vec::new();
+				let filtered = if unfiltered {
+					target
+				} else {
+					let space = DispSpace::identity(layer.bounds, origin);
+					self.apply_filters(
+						cx,
+						sh,
+						scale,
+						target,
+						[w, h],
+						&layer.filters,
+						false,
+						&space,
+						&[],
+						&mut ops,
+						!inline,
+					)
+				};
+				if !inline && filtered != target {
 					self.release(target);
 				}
-				// Vibrant ink with nothing drawn shows nothing.
-				if let Some((shape, radii)) =
-					backdrop.filter(|_| seed.is_none() && layer.vibrancy.is_none())
-				{
-					let read = Read::Composite;
-					self.plan_backdrop(cx, sh, parent, layer, &m, shape, radii, opacity, read);
+				let (small, ext) =
+					self.minify(sh, cx.device, filtered, [w, h], factor, &mut ops, !inline);
+				let out = if cacheable && atlas_slot.is_none() && small != Tex::Cache(key) {
+					// The last pass writes the cache entry directly when it can.
+					self.insert_cache(sh, cx.device, key, rel, scale, Vec2::new(fx, fy), factor, ext);
+					if !retarget_last(&mut ops, small, Tex::Cache(key)) {
+						ops.push(Op::Copy { src: small, dst: Tex::Cache(key), extent: ext });
+					}
+					if !inline {
+						self.release(small);
+					}
+					Tex::Cache(key)
+				} else {
+					small
+				};
+				if inline {
+					parent.segs.push(Seg::Ops(ops));
+				} else {
+					self.bufs.ops.extend(ops);
 				}
-				return;
-			}
-			let mut ops = Vec::new();
-			let filtered = if unfiltered {
-				target
-			} else {
-				let space = DispSpace::identity(layer.bounds, origin);
-				self.apply_filters(
-					cx,
-					sh,
-					scale,
-					target,
-					[w, h],
-					&layer.filters,
-					false,
-					&space,
-					&[],
-					&mut ops,
-					!inline,
-				)
+				let complete = self.bufs.missing == missing;
+				if cacheable {
+					// Planned relative to `base`, cached relative to `lift`.
+					let d = base - lift;
+					if atlas_slot.is_some() {
+						if let Some(e) = self
+							.caches
+							.layer_entries
+							.get_mut(&key)
+							.filter(|e| e.created == frame)
+						{
+							e.items.clear();
+							e.items
+								.extend(self.surfaces.items[depth].iter().map(|(b, h)| (*b + d, *h)));
+							e.nested.clone_from(&self.surfaces.nested[depth]);
+							// A raster missing glyphs is drawn again next frame, not
+							// reused.
+							e.complete = complete;
+						}
+					} else if let Some(e) = self
+						.caches
+						.cache
+						.get_mut(&key)
+						.filter(|e| e.created == frame)
+					{
+						e.items.clear();
+						e.items
+							.extend(self.surfaces.items[depth].iter().map(|(b, h)| (*b + d, *h)));
+						e.nested.clone_from(&self.surfaces.nested[depth]);
+						e.complete = complete;
+					}
+				}
+				let cached = atlas_slot.is_some() || out == Tex::Cache(key);
+				(out, atlas_slot.map(|(_, o)| o), rect, ext, Some(depth), complete, cached)
 			};
-			if !inline && filtered != target {
-				self.release(target);
-			}
-			let (small, ext) = self.minify(sh, cx.device, filtered, [w, h], factor, &mut ops, !inline);
-			let out = if cacheable && small != Tex::Cache(key) {
-				// The last pass writes the cache entry directly when it can.
-				self.insert_cache(sh, cx.device, key, rel, scale, Vec2::new(fx, fy), factor, ext);
-				if !retarget_last(&mut ops, small, Tex::Cache(key)) {
-					ops.push(Op::Copy { src: small, dst: Tex::Cache(key), extent: ext });
-				}
-				if !inline {
-					self.release(small);
-				}
-				Tex::Cache(key)
-			} else {
-				small
-			};
-			if inline {
-				parent.segs.push(Seg::Ops(ops));
-			} else {
-				self.bufs.ops.extend(ops);
-			}
-			let complete = self.bufs.missing == missing;
-			if let Some(e) = self
-				.caches
-				.cache
-				.get_mut(&key)
-				.filter(|e| e.created == frame && cacheable)
-			{
-				// Planned relative to `base`, cached relative to `lift`.
-				let d = base - lift;
-				e.items.clear();
-				e.items
-					.extend(self.surfaces.items[depth].iter().map(|(b, h)| (*b + d, *h)));
-				e.nested.clone_from(&self.surfaces.nested[depth]);
-				// A raster missing glyphs is drawn again next frame, not reused.
-				e.complete = complete;
-			}
-			(out, rect, ext, Some(depth), complete)
-		};
-		if out == Tex::Cache(key)
-			&& let Some(nested) = self.surfaces.nested.get_mut(parent.depth)
-		{
+		if cached && let Some(nested) = self.surfaces.nested.get_mut(parent.depth) {
 			nested.push(key);
 		}
 		let origin = origin_of(rect);
@@ -483,22 +662,57 @@ impl Canvas {
 				.graph_output
 				.map_or(near, |region| (region - base).intersect(&near))
 		};
-		let mut shape = if clears_transparent { near } else { Rect::ZERO };
-		let mut sr0 = [0.0; 4];
-		if let Some(clip) = &layer.output_clip {
+		let comp_m = m * Mat4::from_translation(base.extend(0.0));
+		let (comp_quad, comp_src, comp_uv, atlas_aligned) = if let Some([ox, oy]) = atlas_origin {
+			let step = factor / scale;
+			let atlas_src = Rect::new(
+				near.x - ox as f32 * step,
+				near.y - oy as f32 * step,
+				dims[0] as f32 * step,
+				dims[1] as f32 * step,
+			);
+			let shift = comp_m.w_axis.truncate().truncate();
+			let aligned = layer.output_clip.is_none()
+				&& !clears_transparent
+				&& parent.single_sample
+				&& (parent.scale - scale).abs() <= 1e-4 * scale
+				&& comp_m == Mat4::from_translation(shift.extend(0.0))
+				&& parent.near_pixel_aligned(quad + shift);
+			let comp_quad = if aligned {
+				quad
+			} else {
+				quad.outset(1.5 / scale)
+			};
+			(comp_quad, atlas_src, [1.0, 1.0], aligned)
+		} else {
+			(
+				quad.outset(1.5 / scale),
+				near_used,
+				[uw as f32 / dims[0] as f32, uh as f32 / dims[1] as f32],
+				false,
+			)
+		};
+		let mut shape = if clears_transparent || (atlas_origin.is_some() && !atlas_aligned) {
+			near
+		} else {
+			Rect::ZERO
+		};
+		let sr0 = if let Some(clip) = &layer.output_clip {
 			let clip = self.composite_output_clip(clip, base, quad.outset(1.5 / scale), scale, NONE);
-			let analytic = if clears_transparent {
+			let analytic = if clears_transparent || atlas_origin.is_some() {
 				self.push_rrect_shape(near, Radii::ZERO)
 			} else {
 				NONE
 			};
 			shape.w = -1.0;
-			sr0 = [row_bits(analytic), row_bits(clip), 0.0, 0.0];
-		}
+			[row_bits(analytic), row_bits(clip), 0.0, 0.0]
+		} else {
+			[0.0; 4]
+		};
 		let comp = Comp {
-			m: m * Mat4::from_translation(base.extend(0.0)),
-			quad: quad.outset(1.5 / scale),
-			src: near_used,
+			m: comp_m,
+			quad: comp_quad,
+			src: comp_src,
 			// Mask the entire texel footprint, not the geometric bounds:
 			// fractional source edges already carry coverage in the parent.
 			// Applying that edge coverage again leaves an unmasked fringe.
@@ -516,7 +730,7 @@ impl Canvas {
 				parent.packed_clip(),
 				mask_kind,
 			],
-			extra: [uw as f32 / dims[0] as f32, uh as f32 / dims[1] as f32, mask_base, mask_n],
+			extra: [comp_uv[0], comp_uv[1], mask_base, mask_n],
 		};
 		if layer.blend.needs_destination() {
 			self.plan_blend(cx, sh, parent, comp, layer.blend, shown);
@@ -598,9 +812,15 @@ impl Canvas {
 				(items, &*child, base)
 			},
 			Some(_) => return,
-			None => match self.caches.cache.get(&key) {
-				Some(e) => (&mut self.surfaces.items[parent.depth], &e.items, lift),
-				None => return,
+			None => match cache_hit {
+				Some(CacheHit::Atlas { .. }) => match self.caches.layer_entries.get(&key) {
+					Some(e) => (&mut self.surfaces.items[parent.depth], &e.items, lift),
+					None => return,
+				},
+				_ => match self.caches.cache.get(&key) {
+					Some(e) => (&mut self.surfaces.items[parent.depth], &e.items, lift),
+					None => return,
+				},
 			},
 		};
 		for (b, h) in child_items.iter().filter(|_| graph_output.is_none()) {
@@ -635,7 +855,8 @@ impl Canvas {
 	}
 
 	/// Moves a fresh target into the layer cache under `key` (returning any
-	/// previous entry's target to the pool).
+	/// previous entry's target to the pool and removing any atlas-backed entry
+	/// for `key`).
 	pub(super) fn insert_cache(
 		&mut self,
 		sh: &Shared,
@@ -664,8 +885,122 @@ impl Canvas {
 			nested: Vec::new(),
 			content: 0,
 		};
+		if let Some(old) = self.caches.layer_entries.remove(&key)
+			&& let Some(a) = self.caches.layer_atlases.get_mut(&old.atlas)
+		{
+			a.release_entry(old.ext);
+		}
 		if let Some(old) = self.caches.cache.insert(key, entry) {
 			self.give_back(old.target, frame);
+		}
+	}
+
+	/// Packs a cached layer raster into a shared [`LayerAtlas`] (reusing an
+	/// existing atlas with room that is not currently an active render target
+	/// on the surface chain, else allocating a fresh atlas texture up to
+	/// [`MAX_LAYER_ATLASES`]). Returns `(atlas_key, origin)` on success.
+	pub(super) fn insert_atlas_cache(
+		&mut self,
+		sh: &Shared,
+		device: &gpu::Device,
+		key: u64,
+		rect: [i64; 4],
+		scale: f32,
+		offset: Vec2,
+		factor: f32,
+		ext: [u32; 2],
+	) -> Option<(u64, [u32; 2])> {
+		let frame = sh.frame;
+		let mut found = None;
+		for &id in self.caches.layer_atlas_order.iter().rev() {
+			if self
+				.surfaces
+				.chain
+				.iter()
+				.any(|s| s.target == Tex::Cache(id))
+			{
+				continue;
+			}
+			if let Some(atlas) = self.caches.layer_atlases.get_mut(&id)
+				&& let Some(origin) = atlas.alloc(ext[0], ext[1])
+			{
+				atlas.add_entry(ext);
+				atlas.used = frame;
+				found = Some((id, origin));
+				break;
+			}
+		}
+		let (atlas_id, origin) = if let Some(hit) = found {
+			hit
+		} else {
+			if self.caches.layer_atlases.len() >= MAX_LAYER_ATLASES {
+				return None;
+			}
+			let preferred = if self.caches.layer_atlases.is_empty() {
+				LAYER_ATLAS_FIRST_DIM
+			} else {
+				LAYER_ATLAS_DIM
+			};
+			let dim = preferred.min(sh.max_dim);
+			let target = self.take_target(sh, device, dim, dim);
+			let mut atlas = LayerAtlas::new(target, frame);
+			let Some(origin) = atlas.alloc(ext[0], ext[1]) else {
+				self.give_back(atlas.target, frame);
+				return None;
+			};
+			atlas.add_entry(ext);
+			let atlas_id = loop {
+				let seq = self.caches.next_layer_atlas;
+				self.caches.next_layer_atlas = seq.wrapping_add(1);
+				let id = mix(LAYER_ATLAS_SALT, seq);
+				if !self.caches.layer_atlases.contains_key(&id) && !self.caches.cache.contains_key(&id)
+				{
+					break id;
+				}
+			};
+			self.caches.layer_atlases.insert(atlas_id, atlas);
+			self.caches.layer_atlas_order.push(atlas_id);
+			(atlas_id, origin)
+		};
+		let entry = LayerAtlasEntry {
+			atlas: atlas_id,
+			origin,
+			rect,
+			scale,
+			offset,
+			factor,
+			ext,
+			created: frame,
+			used: frame,
+			ordered: self.surfaces.hold == 0,
+			complete: true,
+			items: Vec::new(),
+			nested: Vec::new(),
+		};
+		if let Some(old) = self.caches.cache.remove(&key) {
+			self.give_back(old.target, frame);
+		}
+		if let Some(old) = self.caches.layer_entries.insert(key, entry)
+			&& let Some(a) = self.caches.layer_atlases.get_mut(&old.atlas)
+		{
+			a.release_entry(old.ext);
+		}
+		Some((atlas_id, origin))
+	}
+
+	/// Removes a newly inserted atlas entry whose layer turned out to draw
+	/// nothing, reclaiming a brand-new uncleared atlas back to the pool.
+	fn remove_atlas_entry(&mut self, key: u64, frame: u64) {
+		if let Some(entry) = self.caches.layer_entries.remove(&key) {
+			let id = entry.atlas;
+			let reclaim = self.caches.layer_atlases.get_mut(&id).is_some_and(|a| {
+				a.release_entry(entry.ext);
+				a.live == 0 && !a.cleared
+			});
+			if reclaim && let Some(a) = self.caches.layer_atlases.remove(&id) {
+				self.caches.layer_atlas_order.retain(|&k| k != id);
+				self.give_back(a.target, frame);
+			}
 		}
 	}
 
@@ -676,10 +1011,18 @@ impl Canvas {
 		let frame = sh.frame;
 		let mut stack: SmallVec<[u64; 8]> = smallvec![key];
 		while let Some(k) = stack.pop() {
-			if let Some(e) = self.caches.cache.get_mut(&k)
+			if let Some(e) = self.caches.cache.get_mut(&k) {
+				if e.used != frame {
+					e.used = frame;
+					stack.extend_from_slice(&e.nested);
+				}
+			} else if let Some(e) = self.caches.layer_entries.get_mut(&k)
 				&& e.used != frame
 			{
 				e.used = frame;
+				if let Some(a) = self.caches.layer_atlases.get_mut(&e.atlas) {
+					a.used = frame;
+				}
 				stack.extend_from_slice(&e.nested);
 			}
 		}
@@ -1285,5 +1628,618 @@ impl Canvas {
 			maps[i - root] = maps[i + 1 - root] * self.surfaces.chain[i + 1].to_parent.inverse();
 		}
 		(root, maps)
+	}
+}
+
+#[cfg(all(test, native))]
+mod tests {
+	use std::f32::consts::FRAC_PI_4;
+
+	use super::*;
+	use crate::{GlyphImage, GlyphKey, GlyphSource, Gpu, Renderer};
+
+	struct NoGlyphs;
+
+	impl GlyphSource for NoGlyphs {
+		fn rasterize(&mut self, _: GlyphKey) -> Option<GlyphImage> {
+			None
+		}
+	}
+
+	/// Appends a small cacheable layer (`> MOST_DRAWS` draws so neither
+	/// `folded` nor `affine_folded` folds it) filled solidly with `color`
+	/// across `bounds` and transformed by `transform`.
+	fn push_cached_tile(scene: &mut Scene, bounds: Rect, transform: Mat4, color: Rgba) {
+		let mut layer = Layer::new(bounds);
+		layer.transform = transform;
+		scene.push_layer(layer);
+		scene.fill(bounds, Radii::ZERO, &Paint::Solid(color));
+		// Extra interior fills keep the layer past `FOLD_UNITS` (8) and
+		// `affine::MOST_DRAWS` (32) without changing its color.
+		for i in 0..33 {
+			let x = bounds.x + 2.0 + (i % 12) as f32 * 2.0;
+			let y = bounds.y + 2.0 + (i / 12) as f32 * 2.0;
+			scene.fill(Rect::new(x, y, 2.0, 2.0), Radii::ZERO, &Paint::Solid(color));
+		}
+		scene.pop_layer();
+	}
+
+	/// Reads RGBA8 pixel `(x, y)` from `Renderer::offscreen_texels` (BGRA8).
+	const fn rgba_at(texels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+		let i = (y * width + x) * 4;
+		[texels[i + 2], texels[i + 1], texels[i], texels[i + 3]]
+	}
+
+	#[test]
+	fn layer_atlas_shelf_packing_respects_gutter_and_overflow() {
+		let gpu = Gpu::new().unwrap();
+		let renderer = Renderer::new(&gpu);
+		let sh = &renderer.sh;
+		let mut canvas = Canvas::new(&gpu.device);
+		let target = canvas.take_target(sh, &gpu.device, 128, 128);
+		let (aw, ah) = (target.w, target.h);
+		let mut atlas = LayerAtlas::new(target, 1);
+
+		assert_eq!(atlas.alloc(0, 16), None);
+		assert_eq!(atlas.alloc(16, 0), None);
+
+		let mut placed: Vec<([u32; 2], [u32; 2])> = Vec::new();
+		let sizes = [[32, 32], [40, 28], [48, 24], [32, 48], [24, 24], [56, 56], [40, 40]];
+		for [w, h] in sizes {
+			if let Some(origin) = atlas.alloc(w, h) {
+				placed.push((origin, [w, h]));
+			}
+		}
+		assert!(placed.len() >= 4, "several tiles pack into one atlas: {placed:?}");
+		// Second tile `[40, 28]` fits tightly on the first `h = 32` shelf.
+		assert_eq!(placed[0].0, [LAYER_ATLAS_GUTTER, LAYER_ATLAS_GUTTER]);
+		assert_eq!(placed[1].0[1], LAYER_ATLAS_GUTTER);
+		assert_eq!(placed[1].0[0], LAYER_ATLAS_GUTTER + 32 + LAYER_ATLAS_GUTTER);
+
+		// Keep allocating until the atlas overflows cleanly.
+		let mut overflowed = false;
+		for _ in 0..64 {
+			if let Some(origin) = atlas.alloc(24, 24) {
+				placed.push((origin, [24, 24]));
+			} else {
+				overflowed = true;
+				break;
+			}
+		}
+		assert!(overflowed, "bounded atlas eventually returns None");
+
+		// Every tile stays inset from all borders and separated from every other
+		// tile by at least `LAYER_ATLAS_GUTTER` transparent texels.
+		for (i, &([x, y], [w, h])) in placed.iter().enumerate() {
+			assert!(x >= LAYER_ATLAS_GUTTER && y >= LAYER_ATLAS_GUTTER);
+			assert!(x + w + LAYER_ATLAS_GUTTER <= aw);
+			assert!(y + h + LAYER_ATLAS_GUTTER <= ah);
+			for &([ox, oy], [ow, oh]) in &placed[i + 1..] {
+				let sep_x = x + w + LAYER_ATLAS_GUTTER <= ox || ox + ow + LAYER_ATLAS_GUTTER <= x;
+				let sep_y = y + h + LAYER_ATLAS_GUTTER <= oy || oy + oh + LAYER_ATLAS_GUTTER <= y;
+				assert!(sep_x || sep_y, "tiles {i} overlap or violate gutter");
+			}
+		}
+	}
+
+	#[test]
+	fn layer_atlas_packs_subrect_uvs_batches_draws_and_never_clears_existing_tiles() {
+		let gpu = Gpu::new().unwrap();
+		let mut renderer = Renderer::new(&gpu);
+		let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+		let green = Rgba::new(0.0, 1.0, 0.0, 1.0);
+		let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+		let yellow = Rgba::new(1.0, 1.0, 0.0, 1.0);
+		let cyan = Rgba::new(0.0, 1.0, 1.0, 1.0);
+		let tile = Rect::new(0.0, 0.0, 32.0, 32.0);
+		let rot_tile = Rect::new(-16.0, -16.0, 32.0, 32.0);
+
+		let build_scene = |dx: f32, with_fifth: bool| {
+			let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+			push_cached_tile(
+				&mut scene,
+				tile,
+				Mat4::from_translation(Vec3::new(10.0 + dx, 10.0, 0.0)),
+				red,
+			);
+			push_cached_tile(
+				&mut scene,
+				tile,
+				Mat4::from_translation(Vec3::new(60.0 + dx, 10.0, 0.0)),
+				green,
+			);
+			push_cached_tile(
+				&mut scene,
+				tile,
+				Mat4::from_translation(Vec3::new(110.0 + dx, 10.0, 0.0)),
+				blue,
+			);
+			push_cached_tile(
+				&mut scene,
+				rot_tile,
+				Mat4::from_translation(Vec3::new(176.0 + dx, 26.0, 0.0))
+					* Mat4::from_rotation_z(FRAC_PI_4),
+				yellow,
+			);
+			if with_fifth {
+				push_cached_tile(
+					&mut scene,
+					tile,
+					Mat4::from_translation(Vec3::new(10.0 + dx, 60.0, 0.0)),
+					cyan,
+				);
+			}
+			scene
+		};
+
+		// Frame 1 (cold): all 4 layers pack into one shared atlas; only the first
+		// pass targeting the atlas clears it.
+		renderer.render_offscreen(
+			&gpu,
+			&build_scene(0.0, false),
+			&mut NoGlyphs,
+			256,
+			128,
+			1.0,
+			Rgba::BLACK,
+		);
+		let texels1 = renderer.offscreen_texels(&gpu);
+		assert_eq!(renderer.root.caches.layer_entries.len(), 4);
+		assert_eq!(renderer.root.caches.layer_atlases.len(), 1);
+		assert!(renderer.root.caches.cache.is_empty());
+		assert!(renderer.root.memory().cache > 0);
+		let (&atlas_id, atlas) = renderer.root.caches.layer_atlases.iter().next().unwrap();
+		assert!(atlas.cleared);
+		assert_eq!(atlas.live, 4);
+		let atlas_passes: Vec<_> = renderer
+			.root
+			.bufs
+			.ops
+			.iter()
+			.filter_map(|op| match op {
+				Op::Pass { target, clear, .. } if *target == Tex::Cache(atlas_id) => {
+					Some(clear.is_some())
+				},
+				_ => None,
+			})
+			.collect();
+		assert_eq!(atlas_passes, vec![true, false, false, false]);
+		assert_eq!(rgba_at(&texels1, 256, 26, 26), [255, 0, 0, 255]);
+		assert_eq!(rgba_at(&texels1, 256, 76, 26), [0, 255, 0, 255]);
+		assert_eq!(rgba_at(&texels1, 256, 126, 26), [0, 0, 255, 255]);
+		assert_eq!(rgba_at(&texels1, 256, 176, 26), [255, 255, 0, 255]);
+		assert_eq!(rgba_at(&texels1, 256, 50, 26), [0, 0, 0, 255]);
+
+		// Frame 2 (warm, shifted): zero cache passes, pixel-aligned layers batch
+		// into one instanced draw, and Comp::src carries exact atlas sub-rect
+		// UVs.
+		renderer.render_offscreen(
+			&gpu,
+			&build_scene(8.0, false),
+			&mut NoGlyphs,
+			256,
+			128,
+			1.0,
+			Rgba::BLACK,
+		);
+		let texels2 = renderer.offscreen_texels(&gpu);
+		let warm_cache_passes = renderer
+			.root
+			.bufs
+			.ops
+			.iter()
+			.filter(|op| matches!(op, Op::Pass { target: Tex::Cache(_), .. }))
+			.count();
+		assert_eq!(warm_cache_passes, 0, "all 4 layers hit the atlas cache");
+		let atlas_draws: Vec<_> = renderer
+			.root
+			.bufs
+			.ops
+			.iter()
+			.filter_map(|op| match op {
+				Op::Pass { target: Tex::Frame, draws, .. } => Some(draws.as_slice()),
+				_ => None,
+			})
+			.flatten()
+			.filter(|d| d.tex == Tex::Cache(atlas_id))
+			.collect();
+		assert!(
+			atlas_draws.iter().any(|d| d.range.len() == 3),
+			"the 3 aligned layers batch into one instanced draw: {atlas_draws:?}"
+		);
+		let dims = renderer.root.dims_of(Tex::Cache(atlas_id));
+		for d in &atlas_draws {
+			for idx in d.range.clone() {
+				let c = &renderer.root.bufs.comps[idx as usize];
+				assert_eq!([c.extra[0], c.extra[1]], [1.0, 1.0]);
+				assert_eq!(c.src.w, dims[0] as f32);
+				assert_eq!(c.src.h, dims[1] as f32);
+				assert!(
+					c.src.x <= -(LAYER_ATLAS_GUTTER as f32) || c.src.y <= -(LAYER_ATLAS_GUTTER as f32)
+				);
+			}
+		}
+		assert_eq!(rgba_at(&texels2, 256, 34, 26), [255, 0, 0, 255]);
+		assert_eq!(rgba_at(&texels2, 256, 84, 26), [0, 255, 0, 255]);
+		assert_eq!(rgba_at(&texels2, 256, 134, 26), [0, 0, 255, 255]);
+		assert_eq!(rgba_at(&texels2, 256, 184, 26), [255, 255, 0, 255]);
+
+		// Frame 3 (incremental addition): adding a 5th tile to the warm atlas
+		// must use `clear: None` so the 4 earlier tiles remain intact.
+		renderer.render_offscreen(
+			&gpu,
+			&build_scene(8.0, true),
+			&mut NoGlyphs,
+			256,
+			128,
+			1.0,
+			Rgba::BLACK,
+		);
+		let texels3 = renderer.offscreen_texels(&gpu);
+		assert_eq!(renderer.root.caches.layer_atlases.len(), 1);
+		assert_eq!(renderer.root.caches.layer_entries.len(), 5);
+		let added_passes: Vec<_> = renderer
+			.root
+			.bufs
+			.ops
+			.iter()
+			.filter_map(|op| match op {
+				Op::Pass { target, clear, .. } if *target == Tex::Cache(atlas_id) => {
+					Some(clear.is_some())
+				},
+				_ => None,
+			})
+			.collect();
+		assert_eq!(added_passes, vec![false], "new tile never clears an existing atlas");
+		assert_eq!(rgba_at(&texels3, 256, 34, 26), [255, 0, 0, 255]);
+		assert_eq!(rgba_at(&texels3, 256, 84, 26), [0, 255, 0, 255]);
+		assert_eq!(rgba_at(&texels3, 256, 134, 26), [0, 0, 255, 255]);
+		assert_eq!(rgba_at(&texels3, 256, 184, 26), [255, 255, 0, 255]);
+		assert_eq!(rgba_at(&texels3, 256, 34, 76), [0, 255, 255, 255]);
+	}
+
+	#[test]
+	fn layer_atlas_eviction_and_drop_rasters_reclaim_atlases_cleanly() {
+		let gpu = Gpu::new().unwrap();
+		let mut renderer = Renderer::new(&gpu);
+		let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+		let green = Rgba::new(0.0, 1.0, 0.0, 1.0);
+		let tile = Rect::new(0.0, 0.0, 32.0, 32.0);
+
+		let mut two = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		push_cached_tile(&mut two, tile, Mat4::from_translation(Vec3::new(8.0, 8.0, 0.0)), red);
+		push_cached_tile(&mut two, tile, Mat4::from_translation(Vec3::new(56.0, 8.0, 0.0)), green);
+		renderer.render_offscreen(&gpu, &two, &mut NoGlyphs, 128, 64, 1.0, Rgba::BLACK);
+		assert_eq!(renderer.root.caches.layer_entries.len(), 2);
+		assert_eq!(renderer.root.caches.layer_atlases.len(), 1);
+		assert_eq!(
+			renderer
+				.root
+				.caches
+				.layer_atlases
+				.values()
+				.next()
+				.unwrap()
+				.live,
+			2
+		);
+
+		// Dropping one layer evicts its entry and decrements live count.
+		let mut one = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		push_cached_tile(&mut one, tile, Mat4::from_translation(Vec3::new(8.0, 8.0, 0.0)), red);
+		renderer.render_offscreen(&gpu, &one, &mut NoGlyphs, 128, 64, 1.0, Rgba::BLACK);
+		assert_eq!(renderer.root.caches.layer_entries.len(), 1);
+		assert_eq!(renderer.root.caches.layer_atlases.len(), 1);
+		assert_eq!(
+			renderer
+				.root
+				.caches
+				.layer_atlases
+				.values()
+				.next()
+				.unwrap()
+				.live,
+			1
+		);
+
+		// Dropping the last layer evicts the atlas back to the pool.
+		let empty = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		renderer.render_offscreen(&gpu, &empty, &mut NoGlyphs, 128, 64, 1.0, Rgba::BLACK);
+		assert!(renderer.root.caches.layer_entries.is_empty());
+		assert!(renderer.root.caches.layer_atlases.is_empty());
+		assert!(renderer.root.caches.layer_atlas_order.is_empty());
+		assert_eq!(renderer.root.memory().cache, 0);
+
+		// Re-creating a cached layer reuses the pooled target with a fresh clear,
+		// and `drop_rasters` reclaims everything cleanly.
+		renderer.render_offscreen(&gpu, &one, &mut NoGlyphs, 128, 64, 1.0, Rgba::BLACK);
+		let texels = renderer.offscreen_texels(&gpu);
+		assert_eq!(renderer.root.caches.layer_atlases.len(), 1);
+		assert_eq!(rgba_at(&texels, 128, 24, 24), [255, 0, 0, 255]);
+		let frame = renderer.sh.frame;
+		renderer.root.drop_rasters(frame);
+		assert!(renderer.root.caches.layer_entries.is_empty());
+		assert!(renderer.root.caches.layer_atlases.is_empty());
+		assert!(renderer.root.caches.layer_atlas_order.is_empty());
+		assert_eq!(renderer.root.memory().cache, 0);
+	}
+
+	#[test]
+	fn layer_atlas_fragmentation_compaction_sizing_and_cap_fallback() {
+		let gpu = Gpu::new().unwrap();
+		let mut renderer = Renderer::new(&gpu);
+		crate::renderer::shared_mut(&mut renderer.sh).frame = 1;
+		let mut canvas = Canvas::new(&gpu.device);
+		let now = web_time::Instant::now();
+
+		// First atlas starts at 1024x1024 (bucketed), not 2048x2048.
+		let (first_id, _) = canvas
+			.insert_atlas_cache(
+				&renderer.sh,
+				&gpu.device,
+				1,
+				[0, 0, 200, 200],
+				1.0,
+				Vec2::ZERO,
+				1.0,
+				[200, 200],
+			)
+			.unwrap();
+		let first = &canvas.caches.layer_atlases[&first_id];
+		assert!(first.target.w <= 1025 && first.target.h <= 1025);
+		assert_eq!(first.live, 1);
+		assert_eq!(first.live_area, 200 * 200);
+		assert_eq!(first.dead_area, 0);
+
+		// Pack enough 200x200 tiles so `next_y >= target.h / 2` (> 512) while
+		// still staying in the first atlas (5 per shelf, 3 shelves = 15 tiles).
+		for key in 2..=15u64 {
+			let (id, _) = canvas
+				.insert_atlas_cache(
+					&renderer.sh,
+					&gpu.device,
+					key,
+					[0, 0, 200, 200],
+					1.0,
+					Vec2::ZERO,
+					1.0,
+					[200, 200],
+				)
+				.unwrap();
+			assert_eq!(id, first_id);
+		}
+		let first = &canvas.caches.layer_atlases[&first_id];
+		assert!(first.next_y >= first.target.h / 2);
+		assert_eq!(first.live, 15);
+		assert_eq!(first.live_area, 15 * 200 * 200);
+
+		// Frame 2: only 3 tiles remain live (live_area = 120_000, < 25% of
+		// 1024^2, dead_area = 480_000). `end_frame` must evict the fragmented
+		// atlas and prune its orphaned entries so survivors repack on the next
+		// frame.
+		crate::renderer::shared_mut(&mut renderer.sh).frame = 2;
+		for key in 1..=3u64 {
+			canvas.keep(&renderer.sh, key);
+		}
+		canvas.end_frame(&renderer.sh, 2, now);
+		assert!(
+			canvas.caches.layer_atlases.is_empty(),
+			"fragmented atlas must be evicted in end_frame"
+		);
+		assert!(
+			canvas.caches.layer_entries.is_empty(),
+			"orphaned entries from fragmented atlas must be pruned"
+		);
+		assert!(canvas.caches.layer_atlas_order.is_empty());
+
+		// Frame 3: repacking the 3 surviving tiles puts them on the top shelf
+		// (`next_y < target.h / 2`) in a fresh (reused) 1024x1024 atlas.
+		crate::renderer::shared_mut(&mut renderer.sh).frame = 3;
+		for key in 1..=3u64 {
+			canvas
+				.insert_atlas_cache(
+					&renderer.sh,
+					&gpu.device,
+					key,
+					[0, 0, 200, 200],
+					1.0,
+					Vec2::ZERO,
+					1.0,
+					[200, 200],
+				)
+				.unwrap();
+		}
+		assert_eq!(canvas.caches.layer_atlases.len(), 1);
+		let repacked = canvas.caches.layer_atlases.values().next().unwrap();
+		assert!(repacked.next_y < repacked.target.h / 2);
+		assert_eq!(repacked.live, 3);
+		assert_eq!(repacked.live_area, 3 * 200 * 200);
+		assert_eq!(repacked.dead_area, 0);
+
+		// Cap fallback: fill all MAX_LAYER_ATLASES atlases completely using
+		// 256x256 tiles; subsequent atlases use LAYER_ATLAS_DIM (2048), and
+		// once all 4 atlases are full, `insert_atlas_cache` returns `None` so
+		// callers fall back to standalone `insert_cache`.
+		let mut key = 100u64;
+		let mut hit_cap = false;
+		for _ in 0..512 {
+			key += 1;
+			if canvas
+				.insert_atlas_cache(
+					&renderer.sh,
+					&gpu.device,
+					key,
+					[0, 0, 256, 256],
+					1.0,
+					Vec2::ZERO,
+					1.0,
+					[256, 256],
+				)
+				.is_none()
+			{
+				hit_cap = true;
+				break;
+			}
+		}
+		assert!(hit_cap, "atlas cap must eventually trigger fallback");
+		assert_eq!(canvas.caches.layer_atlases.len(), MAX_LAYER_ATLASES);
+		let second_id = canvas.caches.layer_atlas_order[1];
+		let second = &canvas.caches.layer_atlases[&second_id];
+		let expected_second = LAYER_ATLAS_DIM.min(renderer.sh.max_dim);
+		assert!(
+			second.target.w >= expected_second && second.target.h >= expected_second,
+			"subsequent atlases use LAYER_ATLAS_DIM"
+		);
+		// Fallback standalone cache insertion works cleanly without growing
+		// atlases.
+		canvas.insert_cache(
+			&renderer.sh,
+			&gpu.device,
+			key,
+			[0, 0, 256, 256],
+			1.0,
+			Vec2::ZERO,
+			1.0,
+			[256, 256],
+		);
+		assert_eq!(canvas.caches.layer_atlases.len(), MAX_LAYER_ATLASES);
+		assert!(canvas.caches.cache.contains_key(&key));
+		assert!(!canvas.caches.layer_entries.contains_key(&key));
+	}
+
+	#[test]
+	fn cache_and_layer_entries_enforce_single_map_ownership() {
+		let gpu = Gpu::new().unwrap();
+		let mut renderer = Renderer::new(&gpu);
+		crate::renderer::shared_mut(&mut renderer.sh).frame = 1;
+		let mut canvas = Canvas::new(&gpu.device);
+		let key = 0xdead_beef_u64;
+
+		// Start in standalone `cache`.
+		canvas.insert_cache(&renderer.sh, &gpu.device, key, [0, 0, 64, 64], 1.0, Vec2::ZERO, 1.0, [
+			64, 64,
+		]);
+		assert!(canvas.caches.cache.contains_key(&key));
+		assert!(!canvas.caches.layer_entries.contains_key(&key));
+		let pool_before = canvas.targets.pool.iter().flatten().count();
+
+		// Promoting the same key into an atlas must evict the standalone entry
+		// and return its GPU target to the pool.
+		let (atlas_id, _) = canvas
+			.insert_atlas_cache(
+				&renderer.sh,
+				&gpu.device,
+				key,
+				[0, 0, 48, 32],
+				1.0,
+				Vec2::ZERO,
+				1.0,
+				[48, 32],
+			)
+			.unwrap();
+		assert!(!canvas.caches.cache.contains_key(&key));
+		assert!(canvas.caches.layer_entries.contains_key(&key));
+		assert_eq!(canvas.targets.pool.iter().flatten().count(), pool_before + 1);
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].live, 1);
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].live_area, 48 * 32);
+
+		// Overwriting the same key in `layer_entries` with a different size
+		// updates `live` and `live_area` cleanly.
+		let (atlas_id2, _) = canvas
+			.insert_atlas_cache(
+				&renderer.sh,
+				&gpu.device,
+				key,
+				[0, 0, 80, 40],
+				1.0,
+				Vec2::ZERO,
+				1.0,
+				[80, 40],
+			)
+			.unwrap();
+		assert_eq!(atlas_id2, atlas_id);
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].live, 1);
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].live_area, 80 * 40);
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].dead_area, 48 * 32);
+
+		// Moving the same key back to standalone `cache` must remove it from
+		// `layer_entries` and decrement the atlas's `live` and `live_area`.
+		canvas.insert_cache(
+			&renderer.sh,
+			&gpu.device,
+			key,
+			[0, 0, 300, 300],
+			1.0,
+			Vec2::ZERO,
+			1.0,
+			[300, 300],
+		);
+		assert!(canvas.caches.cache.contains_key(&key));
+		assert!(!canvas.caches.layer_entries.contains_key(&key));
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].live, 0);
+		assert_eq!(canvas.caches.layer_atlases[&atlas_id].live_area, 0);
+
+		// `keep` marks standalone `key` and any nested atlas entry used without
+		// touching evicted entries.
+		let nested_key = 0xcafe_babe_u64;
+		let (nested_atlas, _) = canvas
+			.insert_atlas_cache(
+				&renderer.sh,
+				&gpu.device,
+				nested_key,
+				[0, 0, 32, 32],
+				1.0,
+				Vec2::ZERO,
+				1.0,
+				[32, 32],
+			)
+			.unwrap();
+		canvas
+			.caches
+			.cache
+			.get_mut(&key)
+			.unwrap()
+			.nested
+			.push(nested_key);
+		crate::renderer::shared_mut(&mut renderer.sh).frame = 2;
+		canvas.keep(&renderer.sh, key);
+		assert_eq!(canvas.caches.cache[&key].used, 2);
+		assert_eq!(canvas.caches.layer_entries[&nested_key].used, 2);
+		assert_eq!(canvas.caches.layer_atlases[&nested_atlas].used, 2);
+	}
+
+	#[test]
+	fn uniform_2d_transform_preserves_scale_invariance_at_tiny_scales() {
+		// Conformal tiny scales, rotations, and reflections are accepted.
+		assert!(uniform_2d_transform(&Mat4::from_scale(Vec3::new(0.01, 0.01, 1.0))));
+		assert!(uniform_2d_transform(&Mat4::from_scale(Vec3::new(-0.01, 0.01, 1.0))));
+		assert!(uniform_2d_transform(
+			&(Mat4::from_scale(Vec3::new(0.005, 0.005, 1.0)) * Mat4::from_rotation_z(FRAC_PI_4))
+		));
+
+		// Non-uniform tiny scales must be rejected.
+		assert!(!uniform_2d_transform(&Mat4::from_scale(Vec3::new(0.01, 0.001, 1.0))));
+		assert!(!uniform_2d_transform(&Mat4::from_scale(Vec3::new(0.01, 0.011, 1.0))));
+
+		// Sheared tiny scales must be rejected.
+		let sheared = Mat4::from_cols(
+			Vec4::new(0.01, 0.0, 0.0, 0.0),
+			Vec4::new(0.005, 0.01, 0.0, 0.0),
+			Vec4::new(0.0, 0.0, 1.0, 0.0),
+			Vec4::new(0.0, 0.0, 0.0, 1.0),
+		);
+		assert!(!uniform_2d_transform(&sheared));
+
+		// Singular (zero), non-finite, and perspective transforms are rejected.
+		assert!(!uniform_2d_transform(&Mat4::from_scale(Vec3::new(0.0, 0.0, 1.0))));
+		assert!(!uniform_2d_transform(&Mat4::from_scale(Vec3::new(
+			f32::INFINITY,
+			f32::INFINITY,
+			1.0
+		))));
+		assert!(!uniform_2d_transform(&Mat4::from_scale(Vec3::new(f32::NAN, f32::NAN, 1.0))));
+		let mut persp = Mat4::IDENTITY;
+		persp.x_axis.w = 0.001;
+		assert!(!uniform_2d_transform(&persp));
 	}
 }

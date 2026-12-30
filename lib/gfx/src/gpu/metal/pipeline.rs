@@ -10,6 +10,7 @@
 use std::{
 	collections::{BTreeMap, hash_map},
 	fmt,
+	path::Path,
 	sync::{Arc, OnceLock},
 };
 
@@ -24,7 +25,7 @@ use objc2::{
 	rc::{Retained, autoreleasepool},
 	runtime::ProtocolObject,
 };
-use objc2_foundation::{NSError, NSString, ns_string};
+use objc2_foundation::{NSError, NSProcessInfo, NSString, ns_string};
 use objc2_metal::{
 	MTLBlendFactor, MTLBlendOperation, MTLCompileOptions, MTLCullMode, MTLDepthStencilState,
 	MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary, MTLPixelFormat, MTLPrimitiveType,
@@ -40,6 +41,7 @@ use super::{
 	device::{Shared, texel},
 };
 use crate::gpu::{
+	cache,
 	shader::Wgsl,
 	types::{
 		Compare, Cull, DepthState, Entry, EntryKind, Error, Factor, LayoutDesc, PipelineDesc, Step,
@@ -576,14 +578,29 @@ fn options(
 	}
 }
 
-/// The newest MSL version `raw`'s compiler accepts, found by compiling an
-/// empty kernel with each from the OS's newest down: patched Macs pair a
-/// new macOS with an older GPU driver whose compiler rejects the OS's
-/// newest ("invalid value 'metal3.2'"), which failed every pipeline. The OS's
-/// newest when none compiles, so pipelines report the compiler's own error.
-pub(super) fn newest_msl(raw: &ProtocolObject<dyn MTLDevice>) -> MTLLanguageVersion {
+/// Bumped when the cached MSL probe layout or probing semantics change.
+const MSL_CACHE_FORMAT: u32 = 1;
+
+/// Supported MSL versions ordered from newest to oldest.
+const MSL_VERSIONS: [MTLLanguageVersion; 8] = [
+	MTLLanguageVersion::Version4_0,
+	MTLLanguageVersion::Version3_2,
+	MTLLanguageVersion::Version3_1,
+	MTLLanguageVersion::Version3_0,
+	MTLLanguageVersion::Version2_4,
+	MTLLanguageVersion::Version2_3,
+	MTLLanguageVersion::Version2_2,
+	MTLLanguageVersion::Version2_1,
+];
+
+/// In-process cache of the probed MSL version for the first GPU seen
+/// (`(device.registryID(), version)`).
+static PROBED_MSL: OnceLock<(u64, MTLLanguageVersion)> = OnceLock::new();
+
+/// Newest MSL version the running OS advertises.
+fn msl_ceiling() -> MTLLanguageVersion {
 	use MTLLanguageVersion as V;
-	let ceiling = if available!(macos = 26.0, ios = 26.0) {
+	if available!(macos = 26.0, ios = 26.0) {
 		V::Version4_0
 	} else if available!(macos = 15.0, ios = 18.0) {
 		V::Version3_2
@@ -599,37 +616,110 @@ pub(super) fn newest_msl(raw: &ProtocolObject<dyn MTLDevice>) -> MTLLanguageVers
 		V::Version2_2
 	} else {
 		V::Version2_1
+	}
+}
+
+/// Disk cache key for the MSL compiler probe, keyed by OS version/build,
+/// GPU device name and the OS ceiling version (matching `metal/archive.rs`,
+/// unlike boot-volatile `MTLDevice.registryID()`).
+fn msl_cache_key(os: &str, device_name: &str, ceiling: MTLLanguageVersion) -> cache::Key {
+	let ceiling_bits = u64::try_from(ceiling.0).unwrap_or(0);
+	cache::Key::new("msl", &(os, device_name, ceiling_bits, MSL_CACHE_FORMAT))
+}
+
+/// Loads a cached MSL probe result from `dir`, rejecting corrupt, unknown or
+/// out-of-ceiling entries.
+fn load_cached_msl(
+	dir: &Path,
+	key: cache::Key,
+	ceiling: MTLLanguageVersion,
+) -> Option<MTLLanguageVersion> {
+	let bytes = key.load(dir)?;
+	let raw = u64::from_le_bytes(bytes.as_slice().try_into().ok()?);
+	let version = MTLLanguageVersion(usize::try_from(raw).ok()?);
+	(version <= ceiling && MSL_VERSIONS.contains(&version)).then_some(version)
+}
+
+/// Stores a probed MSL version atomically in `dir`.
+fn store_cached_msl(dir: &Path, key: cache::Key, version: MTLLanguageVersion) {
+	if let Ok(raw) = u64::try_from(version.0) {
+		key.store(dir, &raw.to_le_bytes());
+	}
+}
+
+/// Resolves the newest accepted MSL version using the disk cache in `dir`
+/// before falling back to `probe`. Returns `(version, verified)` where
+/// `verified` is `false` only when `probe` failed to compile any version.
+fn newest_msl_in(
+	dir: Option<&Path>,
+	os: &str,
+	device_name: &str,
+	ceiling: MTLLanguageVersion,
+	probe: impl FnOnce() -> Option<MTLLanguageVersion>,
+) -> (MTLLanguageVersion, bool) {
+	let key = dir.map(|_| msl_cache_key(os, device_name, ceiling));
+	if let (Some(dir), Some(key)) = (dir, key)
+		&& let Some(version) = load_cached_msl(dir, key, ceiling)
+	{
+		return (version, true);
+	}
+	let Some(version) = probe() else {
+		return (ceiling, false);
 	};
-	let newest_first = [
-		V::Version4_0,
-		V::Version3_2,
-		V::Version3_1,
-		V::Version3_0,
-		V::Version2_4,
-		V::Version2_3,
-		V::Version2_2,
-		V::Version2_1,
-	];
-	let options = MTLCompileOptions::new();
-	let probe = ns_string!("kernel void probe() {}");
-	let accepted = newest_first
-		.into_iter()
-		.filter(|&version| version <= ceiling)
-		.find(|&version| {
-			options.setLanguageVersion(version);
-			raw.newLibraryWithSource_options_error(probe, Some(&options))
-				.is_ok()
-		});
-	let Some(version) = accepted else {
-		return ceiling;
-	};
-	if version != ceiling {
-		tracing::warn!(
-			device = %raw.name(),
-			rejected = ?(ceiling.0 >> 16, ceiling.0 & 0xffff),
-			using = ?(version.0 >> 16, version.0 & 0xffff),
-			"the Metal compiler rejects the system's newest MSL"
-		);
+	if let (Some(dir), Some(key)) = (dir, key) {
+		store_cached_msl(dir, key, version);
+	}
+	(version, true)
+}
+
+/// The newest MSL version `raw`'s compiler accepts, found by compiling an
+/// empty kernel with each from the OS's newest down: patched Macs pair a
+/// new macOS with an older GPU driver whose compiler rejects the OS's
+/// newest ("invalid value 'metal3.2'"), which failed every pipeline. The OS's
+/// newest when none compiles, so pipelines report the compiler's own error.
+///
+/// Cached in-process (`PROBED_MSL`, keyed by `registryID()`) and atomically on
+/// disk in the shared GPU cache directory keyed by `(os_version,
+/// device.name())` (stable across reboots, matching `metal/archive.rs`), so
+/// warm launches skip compiling the probe kernel while automatically re-probing
+/// on OS update or GPU change.
+pub(super) fn newest_msl(raw: &ProtocolObject<dyn MTLDevice>) -> MTLLanguageVersion {
+	let registry_id = raw.registryID();
+	if let Some(&(cached_id, version)) = PROBED_MSL.get()
+		&& cached_id == registry_id
+	{
+		return version;
+	}
+	let ceiling = msl_ceiling();
+	let os = NSProcessInfo::processInfo()
+		.operatingSystemVersionString()
+		.to_string();
+	let device_name = raw.name().to_string();
+	let (version, verified) = newest_msl_in(cache::dir(), &os, &device_name, ceiling, || {
+		let options = MTLCompileOptions::new();
+		let probe = ns_string!("kernel void probe() {}");
+		let accepted = MSL_VERSIONS
+			.into_iter()
+			.filter(|&version| version <= ceiling)
+			.find(|&version| {
+				options.setLanguageVersion(version);
+				raw.newLibraryWithSource_options_error(probe, Some(&options))
+					.is_ok()
+			});
+		if let Some(version) = accepted
+			&& version != ceiling
+		{
+			tracing::warn!(
+				device = %device_name,
+				rejected = ?(ceiling.0 >> 16, ceiling.0 & 0xffff),
+				using = ?(version.0 >> 16, version.0 & 0xffff),
+				"the Metal compiler rejects the system's newest MSL"
+			);
+		}
+		accepted
+	});
+	if verified {
+		let _ = PROBED_MSL.set((registry_id, version));
 	}
 	version
 }
@@ -1060,5 +1150,86 @@ mod tests {
 		assert_eq!(resources.sizes_buffer, Some(3));
 		let late = naga::ResourceBinding { group: 0, binding: 4 };
 		assert_eq!(resources.resources[&late].buffer, Some(1));
+	}
+
+	#[test]
+	fn newest_msl_disk_cache_hits_and_reprobes_on_key_or_corruption_change() {
+		let dir =
+			std::env::temp_dir().join(format!("stencil-msl-probe-cache-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let ceiling = MTLLanguageVersion::Version3_2;
+
+		let mut probes = 0usize;
+		let (first, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.3 (24D60)", "Apple M3", ceiling, || {
+				probes += 1;
+				Some(MTLLanguageVersion::Version3_1)
+			});
+		assert_eq!(first, MTLLanguageVersion::Version3_1);
+		assert!(verified);
+		assert_eq!(probes, 1);
+
+		// Warm launch with identical OS and GPU name skips probing (stable across
+		// reboots).
+		let (warm, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.3 (24D60)", "Apple M3", ceiling, || {
+				probes += 1;
+				Some(MTLLanguageVersion::Version3_2)
+			});
+		assert_eq!(warm, MTLLanguageVersion::Version3_1);
+		assert!(verified);
+		assert_eq!(probes, 1);
+
+		// OS update invalidates cache and re-probes.
+		let (updated_os, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.4 (24E248)", "Apple M3", ceiling, || {
+				probes += 1;
+				Some(MTLLanguageVersion::Version3_2)
+			});
+		assert_eq!(updated_os, MTLLanguageVersion::Version3_2);
+		assert!(verified);
+		assert_eq!(probes, 2);
+
+		// GPU device name change invalidates cache and re-probes.
+		let (other_gpu, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.4 (24E248)", "Apple M4", ceiling, || {
+				probes += 1;
+				Some(MTLLanguageVersion::Version3_0)
+			});
+		assert_eq!(other_gpu, MTLLanguageVersion::Version3_0);
+		assert!(verified);
+		assert_eq!(probes, 3);
+
+		// Corrupt cached payload is rejected and triggers a re-probe.
+		let key = super::msl_cache_key("macOS 15.4 (24E248)", "Apple M4", ceiling);
+		key.store(&dir, &u64::MAX.to_le_bytes());
+		let (repaired, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.4 (24E248)", "Apple M4", ceiling, || {
+				probes += 1;
+				Some(MTLLanguageVersion::Version3_1)
+			});
+		assert_eq!(repaired, MTLLanguageVersion::Version3_1);
+		assert!(verified);
+		assert_eq!(probes, 4);
+
+		// Failed probe returns ceiling without poisoning disk cache.
+		let (failed, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.5 (24F1)", "Apple M4 Pro", ceiling, || {
+				probes += 1;
+				None
+			});
+		assert_eq!(failed, ceiling);
+		assert!(!verified);
+		assert_eq!(probes, 5);
+		let (retried, verified) =
+			super::newest_msl_in(Some(&dir), "macOS 15.5 (24F1)", "Apple M4 Pro", ceiling, || {
+				probes += 1;
+				Some(MTLLanguageVersion::Version3_2)
+			});
+		assert_eq!(retried, MTLLanguageVersion::Version3_2);
+		assert!(verified);
+		assert_eq!(probes, 6);
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

@@ -406,6 +406,65 @@ impl<B: Backend> Device<B> {
 		}
 	}
 
+	/// A texture initialized directly by the CPU with tightly packed mip-0
+	/// `texels`, avoiding GPU upload staging and in-flight synchronization.
+	///
+	/// Returns `None` when the backend or device does not support direct CPU
+	/// texture initialization (or when `desc` is ineligible: a render target,
+	/// transient, array, mipped, multisampled, or depth texture). Returns
+	/// `Some(void_texture)` on allocation or argument failure (with a fault
+	/// raised), matching [`Self::texture`].
+	#[must_use]
+	pub fn cpu_texture(&self, desc: &TextureDesc<'_>, texels: &[u8]) -> Option<Texture<B>> {
+		let [width, height] = desc.size;
+		let max = self.0.caps.max_texture_size;
+		let eligible = desc.layers.is_none()
+			&& desc.mips == 1
+			&& desc.samples == 1
+			&& !desc.uses.contains(Uses::TARGET)
+			&& !desc.uses.contains(Uses::TRANSIENT)
+			&& !desc.format.is_depth()
+			&& (1..=max).contains(&width)
+			&& (1..=max).contains(&height);
+		if !eligible {
+			return None;
+		}
+		let row = u64::from(width) * u64::from(desc.format.texel_bytes());
+		let expected = row.checked_mul(u64::from(height));
+		let sound = admit(
+			&self.0.faults,
+			expected == Some(texels.len() as u64),
+			format_args!(
+				"cpu texture {}: {} bytes for {}x{} {:?}",
+				desc.label,
+				texels.len(),
+				width,
+				height,
+				desc.format
+			),
+		);
+		let raw = if sound {
+			match self.0.raw.cpu_texture(desc, texels) {
+				Ok(Some(raw)) => Some(raw),
+				Ok(None) => return None,
+				Err(error) => {
+					self.0.faults.raise(error);
+					None
+				},
+			}
+		} else {
+			None
+		};
+		Some(Texture {
+			raw,
+			format: desc.format,
+			size: desc.size,
+			layers: desc.layers,
+			samples: desc.samples,
+			uses: desc.uses,
+		})
+	}
+
 	/// A sampler.
 	#[must_use]
 	pub fn sampler(&self, desc: &SamplerDesc<'_>) -> Sampler<B> {

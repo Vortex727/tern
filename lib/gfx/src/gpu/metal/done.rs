@@ -42,15 +42,24 @@ static SETTLED: Condvar = Condvar::new();
 /// hung and the exit goes ahead.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
-/// Counts a command buffer about to be committed, the first time making
-/// the process's exit wait for those in flight.
-fn enter_flight() {
+/// Longest a process's exit waits for an in-flight Metal binary archive write:
+/// past it, the exit cleans up the archive's crash mark and goes ahead.
+const ARCHIVE_EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// Registers [`settle_at_exit`] with `atexit` once per process.
+pub(super) fn ensure_exit_hook() {
 	static AT_EXIT: Once = Once::new();
 	AT_EXIT.call_once(|| {
 		// SAFETY: `settle_at_exit` is an `extern "C" fn()` that never
-		// unwinds (it only locks and waits).
+		// unwinds (it only locks, waits, and performs best-effort cleanup).
 		unsafe { libc::atexit(settle_at_exit) };
 	});
+}
+
+/// Counts a command buffer about to be committed, the first time making
+/// the process's exit wait for those in flight.
+fn enter_flight() {
+	ensure_exit_hook();
 	*IN_FLIGHT.lock() += 1;
 }
 
@@ -63,17 +72,22 @@ fn leave_flight() {
 	}
 }
 
-/// Waits, up to [`EXIT_WAIT`], for the command buffers in flight as the
-/// process exits. On a macOS guest's paravirtual GPU, a process ending
-/// with work still running fails the command buffers other processes run
-/// meanwhile ("Caused GPU Hang") and then ignores their submissions
-/// ("Ignored (for causing prior/excessive GPU errors)"): their frames come
-/// back blank. Metal completes buffers on its own threads, which run on
-/// through the exit.
+/// Blocks new Metal binary archive writes ([`super::archive::begin_exit`]),
+/// waits up to [`EXIT_WAIT`] for the command buffers in flight as the process
+/// exits, then settles any in-flight Metal binary archive write
+/// ([`super::archive::settle_at_exit`]). On a macOS guest's paravirtual GPU,
+/// a process ending with work still running fails the command buffers other
+/// processes run meanwhile ("Caused GPU Hang") and then ignores their
+/// submissions ("Ignored (for causing prior/excessive GPU errors)"): their
+/// frames come back blank. Metal completes buffers on its own threads, which
+/// run on through the exit.
 extern "C" fn settle_at_exit() {
+	super::archive::begin_exit();
 	let deadline = Instant::now() + EXIT_WAIT;
 	let mut in_flight = IN_FLIGHT.lock();
 	while *in_flight > 0 && !SETTLED.wait_until(&mut in_flight, deadline).timed_out() {}
+	drop(in_flight);
+	super::archive::settle_at_exit(Instant::now() + ARCHIVE_EXIT_WAIT);
 }
 
 /// What a committed command buffer settles once it completed.

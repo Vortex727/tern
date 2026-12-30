@@ -572,14 +572,9 @@ pub struct Raster {
 	shadow_sharp:       gpu::Pipeline,
 	shadow_simple:      gpu::Pipeline,
 	comp_normal:        gpu::Pipeline,
-	comp_blend:         gpu::Pipeline,
-	comp_source_out:    gpu::Pipeline,
-	comp_screen:        gpu::Pipeline,
-	comp_exclusion:     gpu::Pipeline,
-	comp_xor:           gpu::Pipeline,
-	comp_knockout:      gpu::Pipeline,
-	comp_mask:          gpu::Pipeline,
-	comp_plus:          gpu::Pipeline,
+	/// Rare non-normal composite blend pipelines built lazily on first use or
+	/// during phase-2 background warming.
+	rare:               Arc<RareComps>,
 	pub(crate) filter:  gpu::Pipeline,
 	/// The primitive pipelines of the registered paint kinds, by
 	/// [`PaintKind::slot`]. Each slot is `None` only while Direct3D 11
@@ -639,7 +634,7 @@ pub struct Pipelines {
 type Built<V> = Arc<OnceLock<V>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EffectState {
+pub enum EffectState {
 	Ready,
 	Pending,
 	Disabled,
@@ -940,7 +935,7 @@ struct Work {
 /// ([`Renderer::finish_shown`]).
 #[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Held {
+pub enum Held {
 	/// The passes of a window frame that showed nothing
 	/// ([`Renderer::present`]), handed over then: every canvas ends its
 	/// frame.
@@ -1341,7 +1336,7 @@ pub fn shader(device: &gpu::Device, label: &str, src: &str) -> gpu::Shader {
 	build_shader(device, label, src, false)
 }
 
-pub(crate) fn effect_shader(device: &gpu::Device, label: &str, src: &str) -> gpu::Shader {
+pub fn effect_shader(device: &gpu::Device, label: &str, src: &str) -> gpu::Shader {
 	build_shader(device, label, src, true)
 }
 
@@ -2021,6 +2016,7 @@ impl Pipelines {
 		for spec in &specs {
 			device.prefetch_pipeline(&spec.desc());
 		}
+		self.base.rare.prefetch();
 		self.warm.glass.get_or_init(|| {
 			device.effect_pipeline(
 				&Spec {
@@ -2078,6 +2074,7 @@ impl Pipelines {
 			});
 		}
 		self.turbulence(device);
+		self.base.rare.warm();
 	}
 
 	/// Phase 1 of Direct3D 11 warm-up (before the window shows its first
@@ -2122,6 +2119,7 @@ impl Pipelines {
 			let Some(multi) = (max > 1).then(|| pipes.multisampled(device, max)) else {
 				return;
 			};
+			multi.rare.warm();
 			let over = pipes.copy(device, TARGET_FORMAT, true, multi.samples);
 			for samples in Caps::sample_counts(counts) {
 				if samples == 1 {
@@ -2141,8 +2139,8 @@ impl Pipelines {
 		// with few threads `in_place_scope` would occupy the pool waiting for
 		// nested work (or park if another thread saturated the pool).
 		// Prioritize glass and registered custom filters ahead of MSAA,
-		// filter-graph, turbulence, and 3D models so on-screen effects pop in
-		// first.
+		// filter-graph, turbulence, rare blend composites, and 3D models so
+		// on-screen effects pop in first.
 		enum Task {
 			Glass,
 			#[cfg(windows)]
@@ -2150,19 +2148,21 @@ impl Pipelines {
 			Filter(Arc<CustomFilter>),
 			Graph,
 			Turbulence,
+			RareComp(RareComp),
 			#[cfg(all(windows, feature = "custom-gpu"))]
 			Nodes,
 			#[cfg(windows)]
 			Msaa,
 		}
 		let filters = pipes.warm.filters.lock().clone();
-		let mut tasks = Vec::with_capacity(5 + filters.len());
+		let mut tasks = Vec::with_capacity(5 + RareComp::ALL.len() + filters.len());
 		tasks.push(Task::Glass);
 		#[cfg(windows)]
 		tasks.extend(pipes.warm.paints.lock().iter().cloned().map(Task::Paint));
 		tasks.extend(filters.into_iter().map(Task::Filter));
 		tasks.push(Task::Graph);
 		tasks.push(Task::Turbulence);
+		tasks.extend(RareComp::ALL.into_iter().map(Task::RareComp));
 		#[cfg(all(windows, feature = "custom-gpu"))]
 		tasks.push(Task::Nodes);
 		#[cfg(windows)]
@@ -2188,6 +2188,9 @@ impl Pipelines {
 			Task::Turbulence => {
 				pipes.turbulence(device);
 				pipes.warm.notify_ready();
+			},
+			Task::RareComp(kind) => {
+				pipes.base.rare.get(kind);
 			},
 			#[cfg(all(windows, feature = "custom-gpu"))]
 			Task::Nodes => {
@@ -2336,7 +2339,10 @@ impl Pipelines {
 			let (main, blend, filter) =
 				(self.main_layout.clone(), self.blend_layout.clone(), self.filter_layout.clone());
 			let module = self.filter_module.clone();
-			stencil_thread::pool(stencil_thread::Qos::Utility).spawn(move || {
+			// Share the user pool with `build_filters` and `warm_rest` so
+			// startup does not spin up the utility rayon pool just for copy
+			// pipelines.
+			stencil_thread::pool(stencil_thread::Qos::User).spawn(move || {
 				let _span = tracing::debug_span!(
 					"warm_pipelines",
 					copies = copies.len(),
@@ -2469,6 +2475,195 @@ struct NarrowRaster {
 	backdrop_punch: gpu::Pipeline,
 }
 
+/// Non-normal composite blend pipelines built lazily on first use or during
+/// phase-2 background warming, keeping startup focused on frame-1 shaders.
+#[derive(Clone, Copy, Debug)]
+enum RareComp {
+	Blend,
+	SourceOut,
+	Screen,
+	Exclusion,
+	Xor,
+	Knockout,
+	Mask,
+	Plus,
+}
+
+impl RareComp {
+	#[cfg(native)]
+	const ALL: [Self; 8] = [
+		Self::Blend,
+		Self::SourceOut,
+		Self::Screen,
+		Self::Exclusion,
+		Self::Xor,
+		Self::Knockout,
+		Self::Mask,
+		Self::Plus,
+	];
+}
+
+/// Lazy composite pipelines for rare blend modes, shared across clones of a
+/// [`Raster`] so compiling once serves every renderer on the device.
+#[derive(Debug)]
+struct RareComps {
+	device:       gpu::Device,
+	main_layout:  gpu::Layout,
+	blend_layout: gpu::Layout,
+	comp_module:  gpu::Shader,
+	format:       Format,
+	samples:      u32,
+	/// On Direct3D 11, derived target formats/sample counts reuse the source
+	/// raster's compiled shader objects without re-running FXC.
+	#[cfg(windows)]
+	source:       Option<Arc<Self>>,
+	slots:        [OnceLock<gpu::Pipeline>; 8],
+}
+
+impl RareComps {
+	fn new(
+		device: gpu::Device,
+		main_layout: gpu::Layout,
+		blend_layout: gpu::Layout,
+		comp_module: gpu::Shader,
+		format: Format,
+		samples: u32,
+	) -> Self {
+		Self {
+			device,
+			main_layout,
+			blend_layout,
+			comp_module,
+			format,
+			samples,
+			#[cfg(windows)]
+			source: None,
+			slots: std::array::from_fn(|_| OnceLock::new()),
+		}
+	}
+
+	fn spec(&self, kind: RareComp) -> Spec<'_> {
+		let strip = Topology::TriangleStrip;
+		let over = Blend::OVER;
+		let comp_color = |label, color: [Factor; 2]| Spec {
+			label,
+			layout: &self.main_layout,
+			module: &self.comp_module,
+			vs: "vs_comp",
+			fs: "fs_comp",
+			format: self.format,
+			blend: Some(Blend { color, alpha: over.alpha }),
+			topology: strip,
+			samples: self.samples,
+			pathless: false,
+		};
+		let comp_both = |label, both: [Factor; 2]| Spec {
+			label,
+			layout: &self.main_layout,
+			module: &self.comp_module,
+			vs: "vs_comp",
+			fs: "fs_comp",
+			format: self.format,
+			blend: Some(Blend::both(both)),
+			topology: strip,
+			samples: self.samples,
+			pathless: false,
+		};
+		match kind {
+			RareComp::Blend => Spec {
+				label:    "stencil comp css blend",
+				layout:   &self.blend_layout,
+				module:   &self.comp_module,
+				vs:       "vs_comp",
+				fs:       "fs_comp_blend",
+				format:   self.format,
+				blend:    Some(over),
+				topology: strip,
+				samples:  self.samples,
+				pathless: false,
+			},
+			RareComp::SourceOut => Spec {
+				label:    "stencil comp source-out",
+				layout:   &self.blend_layout,
+				module:   &self.comp_module,
+				vs:       "vs_comp",
+				fs:       "fs_comp_source_out",
+				format:   self.format,
+				blend:    None,
+				topology: strip,
+				samples:  self.samples,
+				pathless: false,
+			},
+			// Screen: Cs + Cd - Cs*Cd, exact on premultiplied values.
+			RareComp::Screen => comp_color("stencil comp screen", [Factor::OneMinusDst, Factor::One]),
+			// Exclusion: Cs + Cd - 2*Cs*Cd, also exact on premultiplied values.
+			RareComp::Exclusion => {
+				comp_color("stencil comp exclusion", [Factor::OneMinusDst, Factor::OneMinusSrc])
+			},
+			RareComp::Xor => {
+				comp_both("stencil comp xor", [Factor::OneMinusDstAlpha, Factor::OneMinusSrcAlpha])
+			},
+			// Destination-out: Cd*(1-as).
+			RareComp::Knockout => {
+				comp_both("stencil comp destination-out", [Factor::Zero, Factor::OneMinusSrcAlpha])
+			},
+			// Destination-in: Cd*as, including the alpha channel.
+			RareComp::Mask => {
+				comp_both("stencil comp destination-in", [Factor::Zero, Factor::SrcAlpha])
+			},
+			// Plus: Cs + Cd (the unorm target clamps).
+			RareComp::Plus => comp_both("stencil comp plus", [Factor::One, Factor::One]),
+		}
+	}
+
+	fn get(&self, kind: RareComp) -> &gpu::Pipeline {
+		self.slots[kind as usize].get_or_init(|| {
+			#[cfg(windows)]
+			if let Some(source) = &self.source {
+				return source.get(kind).d3d11_target(self.format, self.samples);
+			}
+			self.device.pipeline(&self.spec(kind).desc())
+		})
+	}
+
+	#[cfg(native)]
+	fn prefetch(&self) {
+		for kind in RareComp::ALL {
+			if self.slots[kind as usize].get().is_none() {
+				self.device.prefetch_pipeline(&self.spec(kind).desc());
+			}
+		}
+	}
+
+	#[cfg(native)]
+	fn warm(&self) {
+		for kind in RareComp::ALL {
+			self.get(kind);
+		}
+	}
+
+	#[cfg(windows)]
+	fn d3d11_target(self: &Arc<Self>, format: Format, samples: u32) -> Arc<Self> {
+		let slots = std::array::from_fn(|i| {
+			let cell = OnceLock::new();
+			if let Some(ready) = self.slots[i].get() {
+				let _ = cell.set(ready.d3d11_target(format, samples));
+			}
+			cell
+		});
+		Arc::new(Self {
+			device: self.device.clone(),
+			main_layout: self.main_layout.clone(),
+			blend_layout: self.blend_layout.clone(),
+			comp_module: self.comp_module.clone(),
+			format,
+			samples,
+			source: Some(Arc::clone(self)),
+			slots,
+		})
+	}
+}
+
 impl Raster {
 	/// Reuse the compiled shader objects and fixed-function state, including
 	/// any void pipelines, without translating or compiling on a frame.
@@ -2502,14 +2697,7 @@ impl Raster {
 			shadow_sharp: target(&self.shadow_sharp),
 			shadow_simple: target(&self.shadow_simple),
 			comp_normal: target(&self.comp_normal),
-			comp_blend: target(&self.comp_blend),
-			comp_source_out: target(&self.comp_source_out),
-			comp_screen: target(&self.comp_screen),
-			comp_exclusion: target(&self.comp_exclusion),
-			comp_xor: target(&self.comp_xor),
-			comp_knockout: target(&self.comp_knockout),
-			comp_mask: target(&self.comp_mask),
-			comp_plus: target(&self.comp_plus),
+			rare: self.rare.d3d11_target(format, samples),
 			filter: target(&self.filter),
 			paints: self.paints.iter().map(|p| p.as_ref().map(target)).collect(),
 		}
@@ -2663,45 +2851,14 @@ impl Raster {
 			samples,
 			pathless: false,
 		};
-		let comp_blend = Spec {
-			label: "stencil comp css blend",
-			layout: blend_layout,
-			fs: "fs_comp_blend",
-			..comp_normal
-		};
-		let comp_source_out = Spec {
-			label: "stencil comp source-out",
-			fs: "fs_comp_source_out",
-			blend: None,
-			..comp_blend
-		};
-		// Screen: Cs + Cd - Cs*Cd, exact on premultiplied values.
-		let comp_screen = comp("stencil comp screen", [Factor::OneMinusDst, Factor::One], false);
-		// Exclusion: Cs + Cd - 2*Cs*Cd, also exact on premultiplied values.
-		let comp_exclusion =
-			comp("stencil comp exclusion", [Factor::OneMinusDst, Factor::OneMinusSrc], false);
-		// Destination-out and plus act on alpha like on color.
-		let comp_both = |label, both: [Factor; 2]| Spec {
-			label,
-			layout: main_layout,
-			module: &comp_module,
-			vs: "vs_comp",
-			fs: "fs_comp",
+		let rare = Arc::new(RareComps::new(
+			device.clone(),
+			main_layout.clone(),
+			blend_layout.clone(),
+			comp_module.clone(),
 			format,
-			blend: Some(Blend::both(both)),
-			topology: strip,
 			samples,
-			pathless: false,
-		};
-		// Destination-out: Cd*(1-as).
-		let comp_knockout =
-			comp_both("stencil comp destination-out", [Factor::Zero, Factor::OneMinusSrcAlpha]);
-		// Destination-in: Cd*as, including the alpha channel.
-		let comp_mask = comp_both("stencil comp destination-in", [Factor::Zero, Factor::SrcAlpha]);
-		// Plus: Cs + Cd (the unorm target clamps).
-		let comp_plus = comp_both("stencil comp plus", [Factor::One, Factor::One]);
-		let comp_xor =
-			comp_both("stencil comp xor", [Factor::OneMinusDstAlpha, Factor::OneMinusSrcAlpha]);
+		));
 		let prim = |pathless| Spec {
 			label: if pathless {
 				"stencil prim pathless"
@@ -2775,6 +2932,12 @@ impl Raster {
 			pathless: false,
 		};
 		let compact = device.info().uses_compact_pipelines().then(|| {
+			let comp_screen = rare.spec(RareComp::Screen);
+			let comp_exclusion = rare.spec(RareComp::Exclusion);
+			let comp_xor = rare.spec(RareComp::Xor);
+			let comp_knockout = rare.spec(RareComp::Knockout);
+			let comp_mask = rare.spec(RareComp::Mask);
+			let comp_plus = rare.spec(RareComp::Plus);
 			Box::new(CompactRaster::new(
 				device,
 				&fill,
@@ -2794,7 +2957,9 @@ impl Raster {
 		// Built at once where the API compiles them on the CPU: Direct3D
 		// takes seconds for these large shaders, and one after another on the
 		// main thread they held back a window's first frame by their sum.
-		const SHARED: usize = 21;
+		// Rare non-normal blend composites live in `rare` and compile on demand
+		// or in phase-2 background warming (`Pipelines::warm_rest`).
+		const SHARED: usize = 13;
 		const NARROW: usize = 6;
 		let shared: [Spec<'_>; SHARED] = [
 			prim,
@@ -2809,14 +2974,6 @@ impl Raster {
 			shadow_sharp,
 			shadow_simple,
 			comp_normal,
-			comp_blend,
-			comp_source_out,
-			comp_screen,
-			comp_exclusion,
-			comp_xor,
-			comp_knockout,
-			comp_mask,
-			comp_plus,
 			filter,
 		];
 		let (built, narrow) = if samples == 1 {
@@ -2859,14 +3016,6 @@ impl Raster {
 			shadow_sharp,
 			shadow_simple,
 			comp_normal,
-			comp_blend,
-			comp_source_out,
-			comp_screen,
-			comp_exclusion,
-			comp_xor,
-			comp_knockout,
-			comp_mask,
-			comp_plus,
 			filter,
 		] = built;
 		let mut raster = Self {
@@ -2888,14 +3037,7 @@ impl Raster {
 			shadow_sharp,
 			shadow_simple,
 			comp_normal,
-			comp_blend,
-			comp_source_out,
-			comp_screen,
-			comp_exclusion,
-			comp_xor,
-			comp_knockout,
-			comp_mask,
-			comp_plus,
+			rare,
 			filter,
 			paints: Vec::new(),
 		};
@@ -3031,14 +3173,14 @@ impl Raster {
 			Pipe::ShadowSharp => &self.shadow_sharp,
 			Pipe::ShadowSimple => &self.shadow_simple,
 			Pipe::Comp(BlendMode::Normal) => &self.comp_normal,
-			Pipe::Comp(BlendMode::SourceOut) => &self.comp_source_out,
-			Pipe::Comp(BlendMode::Screen) => &self.comp_screen,
-			Pipe::Comp(BlendMode::Exclusion) => &self.comp_exclusion,
-			Pipe::Comp(BlendMode::Xor) => &self.comp_xor,
-			Pipe::Comp(BlendMode::DestinationOut) => &self.comp_knockout,
-			Pipe::Comp(BlendMode::DestinationIn) => &self.comp_mask,
-			Pipe::Comp(BlendMode::Plus) => &self.comp_plus,
-			Pipe::Comp(_) => &self.comp_blend,
+			Pipe::Comp(BlendMode::SourceOut) => self.rare.get(RareComp::SourceOut),
+			Pipe::Comp(BlendMode::Screen) => self.rare.get(RareComp::Screen),
+			Pipe::Comp(BlendMode::Exclusion) => self.rare.get(RareComp::Exclusion),
+			Pipe::Comp(BlendMode::Xor) => self.rare.get(RareComp::Xor),
+			Pipe::Comp(BlendMode::DestinationOut) => self.rare.get(RareComp::Knockout),
+			Pipe::Comp(BlendMode::DestinationIn) => self.rare.get(RareComp::Mask),
+			Pipe::Comp(BlendMode::Plus) => self.rare.get(RareComp::Plus),
+			Pipe::Comp(_) => self.rare.get(RareComp::Blend),
 			Pipe::Paint(kind) => self
 				.paints
 				.get(kind.slot())
@@ -3071,6 +3213,32 @@ pub fn create_target(device: &gpu::Device, pipes: &Pipelines, w: u32, h: u32) ->
 	));
 	let bind = pipes.texture_bind(device, &texture);
 	Target { texture, bind, w, h, busy: false, released: 0, used: 0 }
+}
+
+/// A 1×1 transparent sampled fallback texture.
+///
+/// On unified-memory devices supporting direct CPU texture init (Apple
+/// Silicon), creates a shared sampled texture and populates its zero pixel
+/// directly at creation without touching `Quiet`, `Uploads`, or submitting a
+/// command buffer (even when another window has frames in flight).
+/// Elsewhere (Intel Macs, VMs, Simulator, Vulkan, D3D11, OpenGL, WebGPU),
+/// creates a 1×1 render target and clears it with an eager `Load::Clear`
+/// pass so the 4 MiB upload staging path stays idle.
+fn create_dummy(device: &gpu::Device, pipes: &Pipelines) -> Target {
+	let desc = TextureDesc::new("stencil dummy", TARGET_FORMAT, [1, 1], Uses::SAMPLED);
+	if let Some(texture) = device.cpu_texture(&desc, &[0; 4]) {
+		let bind = pipes.texture_bind(device, &texture);
+		return Target { texture, bind, w: 1, h: 1, busy: false, released: 0, used: 0 };
+	}
+	let dummy = create_target(device, pipes, 1, 1);
+	let mut clear = device.commands();
+	drop(clear.pass(&PassDesc::new(
+		"stencil dummy clear",
+		&dummy.texture,
+		Load::Clear(PremulRgba([0.0; 4])),
+	)));
+	device.submit([clear], None);
+	dummy
 }
 
 /// A `w x 1` readback-only render target for backdrop sensing (`Tex::Sense`):
@@ -3136,6 +3304,34 @@ fn sense_under(ground: Rgba, clear: Rgba) -> [f32; 3] {
 	[out.0[0], out.0[1], out.0[2]]
 }
 
+/// RAII guard for [`Atlas::begin_uploads`]..[`Atlas::finish_uploads`] so an
+/// unwound panic during prepass preparation never leaves `Atlas::batching`
+/// stuck `true`.
+struct UploadBatch<'a> {
+	shared: &'a mut Shared,
+	done:   bool,
+}
+
+impl<'a> UploadBatch<'a> {
+	const fn begin(shared: &'a mut Shared) -> Self {
+		shared.atlas.begin_uploads();
+		Self { shared, done: false }
+	}
+
+	fn finish(mut self, gpu: &Gpu) {
+		self.shared.atlas.finish_uploads(gpu);
+		self.done = true;
+	}
+}
+
+impl Drop for UploadBatch<'_> {
+	fn drop(&mut self) {
+		if !self.done {
+			self.shared.atlas.abort_uploads();
+		}
+	}
+}
+
 /// Starts a frame and plans `frame.scene` into `canvas`: the serial prepass
 /// on this thread ([`Shared::begin_frame`], then glyph and path placement),
 /// the fragment canvases by dependency level (hashed, planned, uploaded and
@@ -3176,17 +3372,18 @@ fn plan_into(
 		atlas.queue_scene(scene);
 	};
 	let mut glyphs = GlyphPass::new(glyphs, &mut collect);
+	let batch = UploadBatch::begin(shared);
 	// Placement still uses the original serial page-touch order, so the
 	// parallel rasterization only changes when the glyphs are drawn, not the
 	// layout they end up in.
-	let writers = fragments.prepare(shared, gpu, &mut glyphs, &schedule);
-	let root_writes = canvas.prepare(shared, gpu, scene, &mut glyphs);
-	fragments.prepare_paths(shared, gpu, &schedule);
-	canvas.prepare_paths(shared, gpu, scene, scale);
+	let writers = fragments.prepare(batch.shared, gpu, &mut glyphs, &schedule);
+	let root_writes = canvas.prepare(batch.shared, gpu, scene, &mut glyphs);
+	fragments.prepare_paths(batch.shared, gpu, &schedule);
+	canvas.prepare_paths(batch.shared, gpu, scene, scale);
 	if writers {
-		canvas.prepare_hashes(shared, scene, None);
+		canvas.prepare_hashes(batch.shared, scene, None);
 	}
-	shared.atlas.clear_rasters();
+	batch.finish(gpu);
 	drop(span);
 	let view = View {
 		px,
@@ -3511,18 +3708,14 @@ impl Renderer {
 		let device = &gpu.device;
 		let pipes = gpu.pipelines();
 		let atlas = Atlas::new(device, geometry);
-		let dummy = create_target(device, &pipes, 1, 1);
-		// What lacks a texture samples it: a new texture holds anything. A
-		// pass clears it, not a write: a target is private, which only a copy
-		// writes, and a launch that copies nothing keeps the GPU's copy work
-		// (and the driver memory it holds) idle.
-		let mut clear = device.commands();
-		drop(clear.pass(&PassDesc::new(
-			"stencil dummy clear",
-			&dummy.texture,
-			Load::Clear(PremulRgba([0.0; 4])),
-		)));
-		device.submit([clear], None);
+		// What lacks a texture samples this 1×1 transparent fallback. On
+		// unified-memory Apple GPUs, `device.cpu_texture` allocates it without
+		// `Uses::TARGET` and initializes its shared storage directly via
+		// `replaceRegion:` (bypassing `Quiet`, `Uploads`, and command-buffer
+		// submission even while other windows are busy). Elsewhere,
+		// `create_dummy` clears a 1×1 target with an eager `Load::Clear` pass
+		// so the 4 MiB upload staging path stays untouched.
+		let dummy = create_dummy(device, &pipes);
 		let split = splits_frame_data(gpu);
 		if split {
 			tracing::info!("splitting per-frame data into a stream per binding for this adapter");
@@ -6441,5 +6634,35 @@ mod tests {
 
 		// Fully transparent clear and ground fall back to black without NaN.
 		assert_eq!(sense_under(Rgba::TRANSPARENT, Rgba::TRANSPARENT), [0.0, 0.0, 0.0]);
+	}
+
+	#[test]
+	fn rare_composite_pipelines_defer_until_used_or_warmed() {
+		let gpu = Gpu::new().unwrap();
+		let renderer = Renderer::new(&gpu);
+		let rare = &renderer.sh.pipes.base.rare;
+		assert!(
+			rare.slots.iter().all(|slot| slot.get().is_none()),
+			"rare composite pipelines stay uncompiled at startup"
+		);
+		let screen = renderer
+			.sh
+			.pipes
+			.base
+			.pipeline(Pipe::Comp(BlendMode::Screen));
+		assert!(!screen.is_void());
+		assert!(rare.slots[RareComp::Screen as usize].get().is_some());
+		assert!(rare.slots[RareComp::Blend as usize].get().is_none());
+		#[cfg(native)]
+		{
+			rare.warm();
+			assert!(
+				rare
+					.slots
+					.iter()
+					.all(|slot| slot.get().is_some_and(|p| !p.is_void())),
+				"warm builds every deferred composite pipeline"
+			);
+		}
 	}
 }
