@@ -628,7 +628,7 @@ pub type OnGoto = Rc<dyn Fn(&mut Document, &str)>;
 /// Commit callback: a commit chip clicked, with its hash.
 pub type OnCommit = Rc<dyn Fn(&mut Document, &str)>;
 
-fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+fn opt_rc_eq<T: ?Sized>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
 	match (a, b) {
 		(None, None) => true,
 		(Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -637,23 +637,23 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
 }
 
 fn hooks_eq(a: &Hooks, b: &Hooks) -> bool {
-	opt_rc_eq(&a.on_copy, &b.on_copy)
-		&& opt_rc_eq(&a.on_open, &b.on_open)
-		&& opt_rc_eq(&a.on_zoom, &b.on_zoom)
-		&& opt_rc_eq(&a.on_prose, &b.on_prose)
-		&& opt_rc_eq(&a.on_code_span, &b.on_code_span)
-		&& opt_rc_eq(&a.on_image, &b.on_image)
-		&& opt_rc_eq(&a.on_image_zoom, &b.on_image_zoom)
-		&& opt_rc_eq(&a.on_task, &b.on_task)
-		&& opt_rc_eq(&a.on_details, &b.on_details)
-		&& opt_rc_eq(&a.on_code, &b.on_code)
+	opt_rc_eq(a.on_copy.as_ref(), b.on_copy.as_ref())
+		&& opt_rc_eq(a.on_open.as_ref(), b.on_open.as_ref())
+		&& opt_rc_eq(a.on_zoom.as_ref(), b.on_zoom.as_ref())
+		&& opt_rc_eq(a.on_prose.as_ref(), b.on_prose.as_ref())
+		&& opt_rc_eq(a.on_code_span.as_ref(), b.on_code_span.as_ref())
+		&& opt_rc_eq(a.on_image.as_ref(), b.on_image.as_ref())
+		&& opt_rc_eq(a.on_image_zoom.as_ref(), b.on_image_zoom.as_ref())
+		&& opt_rc_eq(a.on_task.as_ref(), b.on_task.as_ref())
+		&& opt_rc_eq(a.on_details.as_ref(), b.on_details.as_ref())
+		&& opt_rc_eq(a.on_code.as_ref(), b.on_code.as_ref())
 		&& a.fences == b.fences
 		&& a.sources == b.sources
 		&& a.code_icons == b.code_icons
 		&& a.copy_code == b.copy_code
 		&& a.cwd == b.cwd
-		&& opt_rc_eq(&a.on_goto, &b.on_goto)
-		&& opt_rc_eq(&a.on_commit, &b.on_commit)
+		&& opt_rc_eq(a.on_goto.as_ref(), b.on_goto.as_ref())
+		&& opt_rc_eq(a.on_commit.as_ref(), b.on_commit.as_ref())
 		&& a.diff_tools == b.diff_tools
 }
 
@@ -951,11 +951,12 @@ fn fill(doc: &mut Document, hooks: &Hooks, mut slot: Slot) -> Option<Slot> {
 	loading.then_some(slot)
 }
 
-/// A lone image as Markdown draws `![name](src)`: `span.md-img[role=img]`
-/// appended to `parent` (a `.md` ancestor styles it), at its natural size,
-/// filled through `hooks`' [`Hooks::on_image`] (its chip without one). The
-/// [`Images`] returned keep it while it loads, for [`Images::refresh`].
-/// Surface hover cards preview a linked picture with it.
+/// A lone image as Markdown draws `![name](src)`.
+///
+/// Appends `span.md-img[role=img]` to `parent` (a `.md` ancestor styles it),
+/// at its natural size, filled through `hooks`' [`Hooks::on_image`] (its chip
+/// without one). The [`Images`] returned keep it while it loads, for
+/// [`Images::refresh`]. Surface hover cards preview a linked picture with it.
 pub fn image(doc: &mut Document, parent: NodeId, name: &str, src: &str, hooks: &Hooks) -> Images {
 	let el = doc.create(Tag::Span);
 	doc.add_class(el, "md-img");
@@ -1449,6 +1450,8 @@ impl MarkdownView {
 			defs: self.defs,
 			source: self.source,
 			open_start: 0,
+			open_blocks: None,
+			open_has_def_marker: false,
 			source_defs: Definitions::default(),
 			dirty: false,
 			states: Vec::new(),
@@ -1468,50 +1471,57 @@ impl MarkdownView {
 /// A mounted [`MarkdownView`].
 pub struct MarkdownHandle {
 	/// The `.md` container.
-	pub root:     NodeId,
+	pub root:            NodeId,
 	/// Top-level headings as `(slug, element)`; the element's `id` is
 	/// `h-{slug}` (the outline is the `h2` subset).
-	pub headings: Vec<(String, NodeId)>,
+	pub headings:        Vec<(String, NodeId)>,
 	/// The mermaid figures, in source order.
-	pub figures:  Vec<Figure>,
+	pub figures:         Vec<Figure>,
 	/// Code highlights retained across source updates, in fence order.
-	highlights:   Vec<highlight::Fill>,
+	highlights:          Vec<highlight::Fill>,
 	/// Images still waiting for the host.
-	images:       Images,
+	images:              Images,
 	/// Parse options of the current source.
-	opts:         Options,
+	opts:                Options,
 	/// Host callbacks.
-	hooks:        Hooks,
+	hooks:               Hooks,
 	/// The source is still arriving.
-	streaming:    bool,
+	streaming:           bool,
 	/// The last render drew an open mermaid fence as code.
-	held:         bool,
+	held:                bool,
 	/// The whole document's definitions.
-	defs:         Rc<Definitions>,
+	defs:                Rc<Definitions>,
 	/// The source drawn.
-	source:       String,
+	source:              String,
 	/// Start of the last streaming-stable chunk.
-	open_start:   usize,
+	open_start:          usize,
+	/// Top-level blocks parsed from `&self.source[self.open_start..]`, when
+	/// known, avoiding a redundant parse of the old tail on [`Self::append`].
+	open_blocks:         Option<usize>,
+	/// Whether `&self.source[self.open_start..]` contains `]:`, the only way
+	/// an append to the tail can introduce or alter a link reference
+	/// definition.
+	open_has_def_marker: bool,
 	/// Definitions in the whole rendered source.
-	source_defs:  Definitions,
+	source_defs:         Definitions,
 	/// Configuration changed since the last render.
-	dirty:        bool,
+	dirty:               bool,
 	/// Renderer state before each top-level block.
-	states:       Vec<RenderState>,
+	states:              Vec<RenderState>,
 	/// Source rows by their bytes ([`Built::source_rows`]).
-	source_rows:  Vec<(Range<usize>, NodeId)>,
+	source_rows:         Vec<(Range<usize>, NodeId)>,
 	/// Top-level blocks by their source bytes ([`Built::sections`]).
-	sections:     Vec<(Range<usize>, NodeId)>,
+	sections:            Vec<(Range<usize>, NodeId)>,
 	/// The code blocks the last render drew, until taken.
-	fences:       Vec<Fence>,
+	fences:              Vec<Fence>,
 	/// Where the drawn nodes come from in the source ([`Built::origins`]).
-	origins:      Origins,
+	origins:             Origins,
 	/// Reconciliation keys for mounted top-level block sections.
-	block_keys:   Vec<u64>,
+	block_keys:          Vec<u64>,
 	/// Next unique reconciliation key for newly built blocks.
-	next_key:     u64,
+	next_key:            u64,
 	/// The tabs and folds the reader chose, kept across renders.
-	picks:        SharedPicks,
+	picks:               SharedPicks,
 }
 
 impl Handle for MarkdownHandle {
@@ -1647,7 +1657,7 @@ fn update_local_text(doc: &mut Document, node: NodeId) {
 			doc.set_attr(node, "title", title);
 		},
 		Some(LocalText::SvgLabel) => {
-			doc.set_attr(node, "aria-label", stencil_i18n::tr!("figure.svg"))
+			doc.set_attr(node, "aria-label", stencil_i18n::tr!("figure.svg"));
 		},
 		Some(LocalText::TikzLabel) => {
 			doc.set_attr(node, "aria-label", stencil_i18n::tr!("figure.tikz"));
@@ -1936,43 +1946,47 @@ impl MarkdownHandle {
 		self.render(doc);
 	}
 
-	/// Appends streamed markdown and updates the view.
+	/// Appends streamed markdown and updates the view, returning the index of
+	/// the first rebuilt section in [`Self::sections`] (`0` on a full render,
+	/// `self.sections().len()` when nothing changed).
 	///
 	/// Closed chunks retain their DOM and metadata; only the last open chunk
 	/// is reparsed. If reference definitions change, the whole document is
 	/// rebuilt because links in earlier chunks can change. After changing
 	/// options or finishing a stream, call this with an empty delta (or
 	/// [`Self::set_source`]) to apply the new configuration.
-	pub fn append(&mut self, doc: &mut Document, delta: &str) {
+	pub fn append(&mut self, doc: &mut Document, delta: &str) -> usize {
 		if delta.is_empty() && !self.dirty {
-			return;
+			return self.sections.len();
 		}
 		if self.dirty {
 			self.source.push_str(delta);
 			self.render(doc);
-			return;
+			return 0;
 		}
 
 		let start = self.open_start;
-		let old_tail_defs = self.opts.definitions(&self.source[start..]);
 		// A skipped title can occur after a definitions-only chunk; the
 		// chunk parser cannot determine whether it was the first block.
 		if start > 0 && self.opts.skip_title {
 			self.source.push_str(delta);
 			self.render(doc);
-			return;
+			return 0;
 		}
-		let mut defs = (*self.defs).clone();
-		defs.append(self.source_defs.clone());
 		let mut opts = self.opts;
 		if start > 0 {
 			opts.skip_title = false;
 		}
-		let old_tail = stencil_markdown::parse_with(&self.source[start..], &opts, &defs);
-		let Some(keep) = self.sections.len().checked_sub(old_tail.blocks.len()) else {
+		let old_blocks = self.open_blocks.unwrap_or_else(|| {
+			let defs = merged_defs(&self.defs, &self.source_defs);
+			stencil_markdown::parse_with(&self.source[start..], &opts, &defs)
+				.blocks
+				.len()
+		});
+		let Some(keep) = self.sections.len().checked_sub(old_blocks) else {
 			self.source.push_str(delta);
 			self.render(doc);
-			return;
+			return 0;
 		};
 		// A definitions-only tail has no block at which to snapshot the
 		// renderer's counters.
@@ -1983,35 +1997,53 @@ impl MarkdownHandle {
 		} else {
 			self.source.push_str(delta);
 			self.render(doc);
-			return;
+			return 0;
+		};
+		// Any 2-byte `]:` in `old_tail + delta` is either already in `old_tail`,
+		// in `delta`, or straddling the boundary (`]` + `:`). Without one,
+		// neither tail can hold a link reference definition.
+		let new_has_def_marker = self.open_has_def_marker
+			|| delta.contains("]:")
+			|| (self.source[start..].ends_with(']') && delta.starts_with(':'));
+		let old_tail_defs = if new_has_def_marker && self.open_has_def_marker {
+			self.opts.definitions(&self.source[start..])
+		} else {
+			Definitions::default()
 		};
 		self.source.push_str(delta);
-		if old_tail_defs != self.opts.definitions(&self.source[start..]) {
+		if new_has_def_marker && old_tail_defs != self.opts.definitions(&self.source[start..]) {
 			self.render(doc);
-			return;
+			return 0;
 		}
-		self.open_start = start
+		let new_open_start = start
 			+ self
 				.opts
 				.chunk_iter(&self.source[start..])
-				.eager()
 				.last()
 				.map_or(0, |range| range.start);
+		self.open_start = new_open_start;
+		self.open_has_def_marker = if new_open_start == start {
+			new_has_def_marker
+		} else {
+			new_has_def_marker && self.source[new_open_start..].contains("]:")
+		};
 
-		let removed: Vec<_> = self.sections[keep..]
-			.iter()
-			.map(|(_, node)| *node)
-			.collect();
-		self.images.0.retain(|slot| {
-			!doc
-				.inclusive_ancestors(slot.el)
-				.any(|node| removed.contains(&node))
-		});
-		self.fences.retain(|fence| {
-			!doc
-				.inclusive_ancestors(fence.card)
-				.any(|node| removed.contains(&node))
-		});
+		if !self.images.0.is_empty() || !self.fences.is_empty() {
+			let removed: Vec<_> = self.sections[keep..]
+				.iter()
+				.map(|(_, node)| *node)
+				.collect();
+			self.images.0.retain(|slot| {
+				!doc
+					.inclusive_ancestors(slot.el)
+					.any(|node| removed.contains(&node))
+			});
+			self.fences.retain(|fence| {
+				!doc
+					.inclusive_ancestors(fence.card)
+					.any(|node| removed.contains(&node))
+			});
+		}
 		self.block_keys.truncate(keep);
 		doc.reconcile_children(
 			self.root,
@@ -2031,7 +2063,32 @@ impl MarkdownHandle {
 		self.source_rows.truncate(state.rows);
 		self.origins.truncate(state.pieces);
 
-		let mut parsed = stencil_markdown::parse_with(&self.source[start..], &opts, &defs);
+		let (mut parsed, open_blocks) = {
+			let defs = merged_defs(&self.defs, &self.source_defs);
+			if new_open_start == start {
+				let parsed = stencil_markdown::parse_with(&self.source[start..], &opts, &defs);
+				let open_blocks = parsed.blocks.len();
+				(parsed, Some(open_blocks))
+			} else if opts.skip_title {
+				let parsed = stencil_markdown::parse_with(&self.source[start..], &opts, &defs);
+				(parsed, None)
+			} else {
+				// `new_open_start` is a chunk sync point: parse closed and open
+				// parts once each so `open_blocks` is exact for the next append.
+				let mut closed =
+					stencil_markdown::parse_with(&self.source[start..new_open_start], &opts, &defs);
+				let mut open =
+					stencil_markdown::parse_with(&self.source[new_open_start..], &opts, &defs);
+				let open_blocks = open.blocks.len();
+				let closed_mermaids = count_mermaids(&closed.blocks);
+				if closed_mermaids > 0 {
+					offset_mermaids(&mut open.blocks, closed_mermaids);
+				}
+				closed.blocks.extend(open.blocks);
+				(closed, Some(open_blocks))
+			}
+		};
+		self.open_blocks = open_blocks;
 		offset_mermaids(&mut parsed.blocks, state.mermaid);
 		let mut states = Vec::new();
 		let mut builder = Builder::new(doc, &self.hooks, &mut self.highlights)
@@ -2068,20 +2125,20 @@ impl MarkdownHandle {
 		self.fences.extend(built.fences);
 		self.states.extend(states);
 		self.register_blocks(doc, keep);
+		keep
 	}
 
 	/// Builds the document's DOM anew.
 	fn render(&mut self, doc: &mut Document) {
 		self.dirty = false;
-		// The open chunk is the last one, and its last line may still be
-		// unfinished: take the boundary before it as soon as that line starts a
-		// block.
+		// The open chunk is the last streaming-stable chunk: a boundary after
+		// a blank line only freezes once its opening line ends in `\n`.
 		self.open_start = self
 			.opts
 			.chunk_iter(&self.source)
-			.eager()
 			.last()
 			.map_or(0, |range| range.start);
+		self.open_has_def_marker = self.source[self.open_start..].contains("]:");
 		self.source_defs = self.opts.definitions(&self.source);
 		self.block_keys.clear();
 		doc.reconcile_children::<u64, NodeId>(
@@ -2091,6 +2148,7 @@ impl MarkdownHandle {
 			|_, _, _, _| {},
 		);
 		let parsed = stencil_markdown::parse_with(&self.source, &self.opts, &self.defs);
+		self.open_blocks = (self.open_start == 0).then_some(parsed.blocks.len());
 		let mut states = Vec::new();
 		let mut builder = Builder::new(doc, &self.hooks, &mut self.highlights)
 			.streaming(self.streaming)
@@ -2131,6 +2189,20 @@ impl MarkdownHandle {
 			|_, _, _, &el| el,
 			|_, _, _, _| {},
 		);
+	}
+}
+
+/// Borrows whichever definition table is non-empty, merging only when both
+/// external and source-local definitions are populated.
+fn merged_defs<'a>(external: &'a Definitions, source: &'a Definitions) -> Cow<'a, Definitions> {
+	if source.is_empty() {
+		Cow::Borrowed(external)
+	} else if external.is_empty() {
+		Cow::Borrowed(source)
+	} else {
+		let mut merged = external.clone();
+		merged.append(source.clone());
+		Cow::Owned(merged)
 	}
 }
 
@@ -3082,7 +3154,7 @@ impl<'b> Builder<'b> {
 					layout::Side::Old => self.diff_cell(parent, r.old.as_ref(), indent, "del", old_text),
 					layout::Side::New => self.diff_cell(parent, r.new.as_ref(), indent, "add", new_text),
 					layout::Side::Both => {
-						self.diff_cell(parent, r.new.as_ref(), indent, "ctx", new_text)
+						self.diff_cell(parent, r.new.as_ref(), indent, "ctx", new_text);
 					},
 				}
 			},
@@ -4832,6 +4904,148 @@ mod tests {
 	}
 
 	#[test]
+	fn append_tracks_split_reference_definition_across_tokens() {
+		let mut doc = Document::new();
+		let mut handle = streaming(&mut doc, "[reference][id]\n\n[id]");
+		assert!(!has_tag(&doc, handle.root, "a"));
+		// Split `]` + `:` across tokens, then complete the URL in a later delta.
+		handle.append(&mut doc, ": https://ex");
+		assert!(has_tag(&doc, handle.root, "a"));
+		handle.append(&mut doc, "ample.com/path\n");
+		let link = doc.query_all("a").unwrap()[0];
+		assert_eq!(
+			doc.attr(link, "href").and_then(|v| v.text()).as_deref(),
+			Some("https://example.com/path")
+		);
+	}
+
+	#[test]
+	fn append_matches_set_source_for_loose_ordered_list() {
+		let doc = assert_streamed_matches_full("1. first\n\n2", &[". second\n"]);
+		assert_eq!(doc.query_all("ol").unwrap().len(), 1);
+		assert_eq!(doc.query_all("li").unwrap().len(), 2);
+	}
+
+	#[test]
+	fn append_matches_set_source_for_orphan_bare_fence_and_ref_def() {
+		let _ =
+			assert_streamed_matches_full("Prose\n\n``", &["`\n[a]: https://example.com\n# Heading\n"]);
+		let doc = assert_streamed_matches_full("Prose [ref][a]\n\n``", &[
+			"`\n[a]: https://example.com\n\n# Heading\n\n| k | v |\n| --- | --- |\n| 1 | 2 |\n",
+		]);
+		assert!(has_tag(&doc, doc.body(), "h1"));
+		assert!(has_tag(&doc, doc.body(), "table"));
+		let links = doc.query_all("a").unwrap();
+		assert_eq!(links.len(), 1);
+		assert_eq!(
+			doc.attr(links[0], "href").and_then(|v| v.text()).as_deref(),
+			Some("https://example.com")
+		);
+	}
+
+	#[test]
+	fn append_matches_set_source_for_grouped_tab_directives() {
+		let doc = assert_streamed_matches_full(":::tab A\nx\n:::\n\n:", &["::tab B\ny\n:::\n"]);
+		assert_eq!(doc.query_all(".md-tabs").unwrap().len(), 1);
+		assert_eq!(doc.query_all(".md-tab").unwrap().len(), 2);
+	}
+
+	#[test]
+	fn append_assigns_unique_mermaid_indices_across_boundary() {
+		let first = "```mermaid\ngraph TD\nA-->B\n```\n";
+		let second = "\n```mermaid\ngraph TD\nC-->D\n```\n";
+		let third = "\n```mermaid\ngraph TD\nE-->F\n```\n";
+		let doc = assert_streamed_matches_full(first, &[second]);
+		let indices: Vec<_> = doc
+			.query_all("[data-m]")
+			.unwrap()
+			.into_iter()
+			.map(|el| doc.attr(el, "data-m").unwrap().text().unwrap().into_owned())
+			.collect();
+		assert_eq!(indices, ["0", "1"]);
+		let doc3 = assert_streamed_matches_full(first, &[second, third]);
+		let indices3: Vec<_> = doc3
+			.query_all("[data-m]")
+			.unwrap()
+			.into_iter()
+			.map(|el| {
+				doc3
+					.attr(el, "data-m")
+					.unwrap()
+					.text()
+					.unwrap()
+					.into_owned()
+			})
+			.collect();
+		assert_eq!(indices3, ["0", "1", "2"]);
+	}
+
+	fn dom_snapshot(doc: &Document, id: NodeId) -> String {
+		use std::fmt::Write as _;
+
+		fn write_node(doc: &Document, id: NodeId, out: &mut String) {
+			let node = doc.node(id);
+			match &node.kind {
+				NodeKind::Text(t) => {
+					let _ = write!(out, "{t:?}");
+				},
+				NodeKind::Element(tag) => {
+					let mut classes: Vec<_> =
+						node.classes.iter().map(|c| c.text().to_string()).collect();
+					classes.sort();
+					let mut attrs: Vec<_> = node
+						.attrs
+						.iter()
+						.filter_map(|(k, v)| Some((k.text().to_string(), v.text()?.into_owned())))
+						.collect();
+					attrs.sort();
+					let _ = write!(out, "<{} class={classes:?} attrs={attrs:?}>", tag.name());
+					for &child in doc.children(id) {
+						if doc.node(child).pseudo.is_none() {
+							write_node(doc, child, out);
+						}
+					}
+					let _ = write!(out, "</{}>", tag.name());
+				},
+			}
+		}
+
+		let mut out = String::new();
+		write_node(doc, id, &mut out);
+		out
+	}
+
+	fn assert_streamed_matches_full(initial: &str, deltas: &[&str]) -> Document {
+		let mut full_src = String::from(initial);
+		for delta in deltas {
+			full_src.push_str(delta);
+		}
+		let mut full_doc = Document::new();
+		let mut full_handle = streaming(&mut full_doc, "");
+		full_handle.set_source(&mut full_doc, &full_src);
+		let expected = dom_snapshot(&full_doc, full_handle.root);
+
+		let mut streamed_doc = Document::new();
+		let mut streamed_handle = streaming(&mut streamed_doc, initial);
+		for delta in deltas {
+			streamed_handle.append(&mut streamed_doc, delta);
+		}
+		assert_eq!(streamed_handle.source(), full_src);
+		assert_eq!(dom_snapshot(&streamed_doc, streamed_handle.root), expected);
+
+		let mut from_empty_doc = Document::new();
+		let mut from_empty = streaming(&mut from_empty_doc, "");
+		from_empty.append(&mut from_empty_doc, initial);
+		for delta in deltas {
+			from_empty.append(&mut from_empty_doc, delta);
+		}
+		assert_eq!(from_empty.source(), full_src);
+		assert_eq!(dom_snapshot(&from_empty_doc, from_empty.root), expected);
+
+		streamed_doc
+	}
+
+	#[test]
 	fn empty_append_applies_stream_finalization() {
 		let mut doc = Document::new();
 		let mut handle = streaming(&mut doc, "```mermaid\ngraph TD\nA-->B");
@@ -4849,14 +5063,14 @@ mod tests {
 		let root = doc.mount_component::<MarkdownView>(
 			body,
 			MarkdownView::default()
-				.source("First\n\nSecond")
+				.source("First\n\nSecond\n")
 				.streaming(true),
 		);
 		let first = doc.children(root)[0];
 		doc.patch_component::<MarkdownView>(
 			root,
 			MarkdownView::default()
-				.source("First\n\nSecond **bold**")
+				.source("First\n\nSecond\n**bold**")
 				.streaming(true),
 		);
 		assert_eq!(doc.children(root)[0], first, "retained streaming append keeps closed block");

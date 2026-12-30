@@ -22,7 +22,7 @@ use crate::{
 	css::{
 		self, BgSize, Calc, ClipShape, CssWide, DeclValue, Declaration, FilterFn, FontLengthMetrics,
 		Image, Keyword, Length, LengthContext, Property, PseudoElement, RadialSize, Scheme, Shadow,
-		ShapeRadius, TrackSize, Value,
+		ShapeRadius, TrackSize, Transform, TransformOp, Value,
 	},
 	font_metrics::{self, LengthSource},
 	gfx,
@@ -377,18 +377,27 @@ pub(super) fn blocks_patch(d: &Declaration) -> u8 {
 	bits
 }
 
+/// Whether every length in `list` (from index `start`) is px or a percentage,
+/// requiring no contextual resolution at zoom 1.
+fn transform_is_absolute(list: &Transform, start: usize) -> bool {
+	let is_abs = |l: &Length| matches!(l, Length::Px(_) | Length::Percent(_));
+	list.iter().skip(start).all(|op| match op.as_ref() {
+		TransformOp::Translate(x, y, z) => is_abs(x) && is_abs(y) && is_abs(z),
+		TransformOp::Perspective(Some(l)) => is_abs(l),
+		TransformOp::Interpolated { from, to, start, .. } => {
+			transform_is_absolute(from, *start) && transform_is_absolute(to, *start)
+		},
+		_ => true,
+	})
+}
+
 /// Whether typed inline `value` computes to itself up to the element's zoom:
 /// a number, or a transform list whose lengths are px or percentages. Such
 /// a value records no [`LengthReads`].
 pub(super) fn absolute(value: &Value) -> bool {
 	match value {
 		Value::Number(_) => true,
-		Value::Transforms(list) => {
-			let mut relative = false;
-			// At zoom 1 only relative lengths and `calc()` need resolving.
-			list.clone().absolutize(1.0, |_| relative = true);
-			!relative
-		},
+		Value::Transforms(list) => transform_is_absolute(list, 0),
 		_ => false,
 	}
 }

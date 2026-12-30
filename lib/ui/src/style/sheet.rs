@@ -59,8 +59,9 @@ impl Sheet {
 	#[must_use]
 	pub fn file(&self) -> Option<PathBuf> {
 		let (rust, css) = self.include?;
-		let mut file = PathBuf::new();
-		for part in Path::new(rust).parent()?.join(css).components() {
+		let parent = Path::new(rust).parent()?;
+		let mut file = PathBuf::with_capacity(rust.len() + css.len());
+		for part in parent.components().chain(Path::new(css).components()) {
 			match part {
 				Component::ParentDir
 					if matches!(file.components().next_back(), Some(Component::Normal(_))) =>
@@ -918,12 +919,56 @@ struct SelectorIndex {
 	universal: Bucket,
 }
 
+/// Fields shared by every index [`Entry`] filed for one selector.
+struct EntryBase<'a> {
+	scopes:   ScopeMask,
+	rule:     &'a Rc<Rule>,
+	selector: u16,
+	state:    ElementState,
+	test:     SubjectTest,
+}
+
+impl Buckets {
+	/// Files one selector under every bucket key, moving `filter` directly in
+	/// the common single-key case.
+	fn file_keys(
+		&mut self,
+		mut keys: SmallVec<[BucketKey; 2]>,
+		filter: AncestorFilter,
+		base: EntryBase<'_>,
+	) {
+		if keys.len() == 1
+			&& let Some(key) = keys.pop()
+		{
+			self.file(key, base.scopes, Entry {
+				filter,
+				rule: Rc::clone(base.rule),
+				selector: base.selector,
+				state: base.state,
+				test: base.test,
+			});
+			return;
+		}
+		for key in keys {
+			self.file(key, base.scopes, Entry {
+				filter:   filter.clone(),
+				rule:     Rc::clone(base.rule),
+				selector: base.selector,
+				state:    base.state,
+				test:     base.test,
+			});
+		}
+	}
+}
+
 impl SelectorIndex {
 	fn add(&mut self, rule: &Rc<Rule>, values: &mut BloomValues) {
+		let conditions = rule.conditions.as_deref();
+		let roots = conditions.map_or_default(Conditions::scope_roots);
 		for (i, selector) in rule.selectors.iter().enumerate() {
 			if !selector.never_matches() {
 				let i = u16::try_from(i).expect("fewer than 65536 selectors in a rule");
-				self.insert(rule, i, values);
+				self.insert(rule, i, roots, conditions, values);
 			}
 		}
 	}
@@ -937,35 +982,50 @@ impl SelectorIndex {
 	}
 
 	/// Files one selector of `rule` where [`CompiledSelector::filing`] says.
-	fn insert(&mut self, rule: &Rc<Rule>, selector: u16, values: &mut BloomValues) {
+	fn insert(
+		&mut self,
+		rule: &Rc<Rule>,
+		selector: u16,
+		roots: &[CompiledSelector],
+		conditions: Option<&Conditions>,
+		values: &mut BloomValues,
+	) {
 		let compiled = &rule.selectors[usize::from(selector)];
 		let filter = compiled.ancestor_filter(values);
-		let roots = rule
-			.conditions
-			.as_deref()
-			.map_or_default(Conditions::scope_roots);
 		let (filing, state, proven) = compiled.filing(roots);
-		let (scopes, contextual) = rule
-			.conditions
-			.as_ref()
-			.map_or((ScopeMask::EMPTY, false), |group| {
-				(group.mask, group.contextual(&rule.source[usize::from(selector)]))
-			});
+		let (scopes, contextual) = conditions.map_or((ScopeMask::EMPTY, false), |group| {
+			(group.mask, group.contextual(&rule.source[usize::from(selector)]))
+		});
 		let test = SubjectTest::new(proven, proven && compiled.is_single(), contextual);
-		let entry = || Entry { filter: filter.clone(), rule: Rc::clone(rule), selector, state, test };
+		let base = EntryBase { scopes, rule, selector, state, test };
 		match filing {
-			Filing::Subject(keys) => keys
-				.into_iter()
-				.for_each(|key| self.own.file(key, scopes, entry())),
-			Filing::Parent(keys) => keys
-				.into_iter()
-				.for_each(|key| self.parent.file(key, scopes, entry())),
-			Filing::Universal => self.universal.push(scopes, entry()),
+			Filing::Subject(keys) => self.own.file_keys(keys, filter, base),
+			Filing::Parent(keys) => self.parent.file_keys(keys, filter, base),
+			Filing::Universal => self.universal.push(scopes, Entry {
+				filter,
+				rule: Rc::clone(rule),
+				selector,
+				state,
+				test,
+			}),
 		}
 	}
 }
 
 impl RuleIndex {
+	/// Reserves class-bucket capacity ahead of a multi-sheet batch so startup
+	/// installation avoids repeated hash-table rehashes.
+	fn reserve(&mut self, rules: usize) {
+		if rules < 16 {
+			return;
+		}
+		let extra = (rules / 2).min(4096);
+		let classes = &mut self.selectors.own.classes;
+		if classes.capacity() < classes.len() + extra {
+			classes.reserve(extra);
+		}
+	}
+
 	fn add(&mut self, rule: &Rc<Rule>, values: &mut BloomValues) {
 		self.selectors.add(rule, values);
 		if rule
@@ -1083,17 +1143,19 @@ pub(super) fn media_changes(
 
 /// Registers the built-in rules before any author sheet.
 pub(super) fn load_user_agent(styles: &mut Styles) {
-	add_parsed(
+	let mut groups = Groups::default();
+	let layered = insert_compiled(
 		styles,
+		&mut groups,
 		UA.name,
-		UA.css.into(),
-		UA.compiled.clone(),
+		UA.css,
+		UA.compiled,
 		SheetOrigin::UserAgent,
 		None,
 		UA.file(),
 		Binding::Document,
-		true,
 	);
+	finish_sheet_batch(styles, layered);
 }
 
 /// Records in `styles` what `rule`'s declarations declare (the extensions
@@ -1128,11 +1190,166 @@ pub(super) fn note(styles: &Styles, rule: &Rule) {
 	}
 }
 
-/// Registers the tree in cascade slot `slot` (`None`: after every sheet
-/// so far). Static buffers stay shared; runtime buffers move into the index.
+/// Clears scope caches and recomputes cascade layer ranks once after a sheet
+/// registration or batch.
+fn finish_sheet_batch(styles: &mut Styles, layered: bool) {
+	styles.index.clear_scope_cache();
+	if layered {
+		order_layers(styles);
+	}
+}
+
+/// Inserts `record` at its cascade `slot` and updates active `@keyframes`.
+fn insert_record(styles: &mut Styles, record: SheetRecord, slot: u32) {
+	let append = styles.sheets.last().is_none_or(|s| s.slot < slot);
+	if append {
+		for keyframes in &record.keyframes {
+			let name = keyframes.block.name.as_str();
+			if let Some(active) = styles.keyframes.get_mut(name) {
+				*active = Rc::clone(keyframes);
+			} else {
+				styles
+					.keyframes
+					.insert(name.to_owned(), Rc::clone(keyframes));
+			}
+		}
+		styles.sheets.push(record);
+		return;
+	}
+	let at = styles.sheets.partition_point(|s| s.slot < slot);
+	for keyframes in &record.keyframes {
+		if !styles.sheets[at..].iter().any(|sheet| {
+			sheet
+				.keyframes
+				.iter()
+				.any(|other| other.block.name == keyframes.block.name)
+		}) {
+			let name = keyframes.block.name.as_str();
+			if let Some(active) = styles.keyframes.get_mut(name) {
+				*active = Rc::clone(keyframes);
+			} else {
+				styles
+					.keyframes
+					.insert(name.to_owned(), Rc::clone(keyframes));
+			}
+		}
+	}
+	styles.sheets.insert(at, record);
+}
+
+/// Registers a static compiled sheet into `styles` without cloning its
+/// `Stylesheet`, `StyleRule` or `Keyframes` buffers. Returns whether the sheet
+/// declared any cascade layers; callers finalize a batch with
+/// [`finish_sheet_batch`].
 #[expect(clippy::too_many_arguments, reason = "sheet registration fields")]
-fn add_parsed(
+fn insert_compiled(
 	styles: &mut Styles,
+	groups: &mut Groups,
+	name: &str,
+	source: &'static str,
+	sheet: &'static css::Stylesheet,
+	origin: SheetOrigin,
+	slot: Option<u32>,
+	file: Option<PathBuf>,
+	binding: Binding,
+) -> bool {
+	let slot = slot.unwrap_or_else(|| {
+		styles.sheet_count += 1;
+		styles.sheet_count - 1
+	});
+	let layered = !sheet.layers.is_empty();
+	let component = binding.component();
+	let confined = matches!(binding, Binding::Program(_));
+	if let Binding::Component(host, sheet) = &binding {
+		styles.component_sheets.insert((*host, *sheet));
+	}
+	let mut record = SheetRecord {
+		name: name.into(),
+		file,
+		slot,
+		binding,
+		clean: true,
+		origin,
+		layers: sheet.layers.clone(),
+		source: source.into(),
+		rules: Vec::with_capacity(sheet.rules.len()),
+		keyframes: Vec::with_capacity(sheet.keyframes.len()),
+	};
+	for rule in sheet.rules.as_slice() {
+		let (selectors, conditions) =
+			groups.compile(styles, rule.conditions.clone(), component, &rule.selectors);
+		let (parsed, pending) = match &rule.declarations {
+			css::CssList::Static(declarations) => (OnceCell::new(), Some(*declarations)),
+			owned => (OnceCell::from(Parsed::new(owned.clone(), origin)), None),
+		};
+		let layer = rule
+			.layer
+			.map(|l| u32::try_from(l).expect("fewer than 2^32 layers in a sheet"));
+		let compiled = Rc::new(Rule {
+			selectors,
+			source: rule.selectors.clone(),
+			parsed,
+			compiled: pending,
+			noted: Cell::new(false),
+			media: rule.media,
+			starting: rule.starting,
+			confined,
+			conditions,
+			origin,
+			layer,
+			// Layered rules get theirs from `order_layers` when the batch
+			// finishes.
+			rank: Cell::new(origin.rank(None)),
+			sheet: slot,
+			line: rule.line,
+			column: rule.column,
+		});
+		if pending.is_none() {
+			note(styles, &compiled);
+		}
+		styles.index.add(&compiled, &mut styles.deps.bloom_values);
+		record.rules.push(compiled);
+	}
+	let mut declared_owners = 0u64;
+	for keyframes in sheet.keyframes.as_slice() {
+		let mut block = keyframes.clone();
+		if block
+			.frames
+			.iter()
+			.any(|frame| frame.declarations.needs_binding())
+		{
+			for index in 0..block.frames.len() {
+				if block.frames[index].declarations.needs_binding() {
+					block.frames[index].declarations.bind_extensions();
+				}
+			}
+		}
+		for frame in block.frames.as_slice() {
+			for declaration in frame.declarations.as_slice() {
+				note_property(&mut styles.keyframe_properties, declaration.property);
+				declared_owners |= crate::extension::owning(declaration.property);
+			}
+		}
+		record
+			.keyframes
+			.push(Rc::new(SheetKeyframes { block, confined }));
+	}
+	if declared_owners != 0 {
+		styles
+			.declared
+			.update(|declared| declared | declared_owners);
+	}
+	insert_record(styles, record, slot);
+	layered
+}
+
+/// Registers an owned parsed sheet in cascade slot `slot` (`None`: after every
+/// sheet so far). Returns whether the sheet declared any cascade layers;
+/// callers finalize a batch with [`finish_sheet_batch`].
+#[expect(clippy::too_many_arguments, reason = "sheet registration fields")]
+fn insert_parsed(
+	styles: &mut Styles,
+	groups: &mut Groups,
 	name: &str,
 	source: Cow<'static, str>,
 	sheet: css::Stylesheet,
@@ -1141,7 +1358,7 @@ fn add_parsed(
 	file: Option<PathBuf>,
 	binding: Binding,
 	clean: bool,
-) {
+) -> bool {
 	let slot = slot.unwrap_or_else(|| {
 		styles.sheet_count += 1;
 		styles.sheet_count - 1
@@ -1164,7 +1381,6 @@ fn add_parsed(
 		rules: Vec::with_capacity(sheet.rules.len()),
 		keyframes: Vec::with_capacity(sheet.keyframes.len()),
 	};
-	let mut groups = Groups::default();
 	for rule in sheet.rules {
 		let (selectors, conditions) =
 			groups.compile(styles, rule.conditions, component, &rule.selectors);
@@ -1187,7 +1403,8 @@ fn add_parsed(
 			conditions,
 			origin,
 			layer,
-			// Layered rules get theirs from `order_layers` below.
+			// Layered rules get theirs from `order_layers` when the batch
+			// finishes.
 			rank: Cell::new(origin.rank(None)),
 			sheet: slot,
 			line: rule.line,
@@ -1199,6 +1416,7 @@ fn add_parsed(
 		styles.index.add(&compiled, &mut styles.deps.bloom_values);
 		record.rules.push(compiled);
 	}
+	let mut declared_owners = 0u64;
 	for mut keyframes in sheet.keyframes {
 		for index in 0..keyframes.frames.len() {
 			if keyframes.frames[index].declarations.needs_binding() {
@@ -1207,32 +1425,40 @@ fn add_parsed(
 			let frame = &keyframes.frames[index];
 			for declaration in &frame.declarations {
 				note_property(&mut styles.keyframe_properties, declaration.property);
-				let owners = crate::extension::owning(declaration.property);
-				styles.declared.update(|declared| declared | owners);
+				declared_owners |= crate::extension::owning(declaration.property);
 			}
 		}
 		record
 			.keyframes
 			.push(Rc::new(SheetKeyframes { block: keyframes, confined }));
 	}
-	let at = styles.sheets.partition_point(|s| s.slot < slot);
-	for keyframes in &record.keyframes {
-		if !styles.sheets[at..].iter().any(|sheet| {
-			sheet
-				.keyframes
-				.iter()
-				.any(|other| other.block.name == keyframes.block.name)
-		}) {
-			styles
-				.keyframes
-				.insert(keyframes.block.name.to_string(), Rc::clone(keyframes));
-		}
+	if declared_owners != 0 {
+		styles
+			.declared
+			.update(|declared| declared | declared_owners);
 	}
-	styles.sheets.insert(at, record);
-	styles.index.clear_scope_cache();
-	if layered {
-		order_layers(styles);
-	}
+	insert_record(styles, record, slot);
+	layered
+}
+
+/// Registers the tree in cascade slot `slot` (`None`: after every sheet
+/// so far). Static buffers stay shared; runtime buffers move into the index.
+#[expect(clippy::too_many_arguments, reason = "sheet registration fields")]
+fn add_parsed(
+	styles: &mut Styles,
+	name: &str,
+	source: Cow<'static, str>,
+	sheet: css::Stylesheet,
+	origin: SheetOrigin,
+	slot: Option<u32>,
+	file: Option<PathBuf>,
+	binding: Binding,
+	clean: bool,
+) {
+	let mut groups = Groups::default();
+	let layered =
+		insert_parsed(styles, &mut groups, name, source, sheet, origin, slot, file, binding, clean);
+	finish_sheet_batch(styles, layered);
 }
 
 /// Ranks every rule by its origin and cascade layer: per origin, the layers
@@ -1570,15 +1796,45 @@ impl Document {
 		debug_assert!(errors.is_empty(), "stylesheet {} has errors: {errors:?}", sheet.name);
 	}
 
-	/// Appends compiled sheets in cascade order, reporting errors as
-	/// [`Self::add_style`] does.
+	/// Appends compiled sheets in cascade order in a single batch, reporting
+	/// errors as [`Self::add_style`] does.
 	///
 	/// # Panics
 	/// In debug builds, on unexpected parse errors.
 	pub fn add_styles(&mut self, sheets: &[Sheet]) {
-		for sheet in sheets {
-			self.add_style(sheet);
+		self.add_style_slices(&[sheets]);
+	}
+
+	/// Appends several slices of compiled sheets in cascade order in a single
+	/// batch, sharing condition interning and deferring scope-cache clearing,
+	/// cascade-layer ordering and style invalidation until the batch finishes.
+	///
+	/// # Panics
+	/// In debug builds, on unexpected parse errors.
+	pub fn add_style_slices(&mut self, slices: &[&[Sheet]]) {
+		let total_sheets: usize = slices.iter().map(|s| s.len()).sum();
+		if total_sheets == 0 {
+			return;
 		}
+		let total_rules: usize = slices
+			.iter()
+			.flat_map(|s| s.iter())
+			.map(|s| s.compiled.rules.len())
+			.sum();
+		self.styles.sheets.reserve(total_sheets);
+		self.styles.index.reserve(total_rules);
+		let mut groups = Groups::default();
+		let mut layered = false;
+		for sheet in slices.iter().flat_map(|s| s.iter()) {
+			let (errors, sheet_layered) = self.register_compiled_in(None, sheet, &mut groups);
+			layered |= sheet_layered;
+			if !errors.is_empty() {
+				tracing::warn!(sheet = sheet.name, count = errors.len(), "stylesheet has parse errors");
+			}
+			debug_assert!(errors.is_empty(), "stylesheet {} has errors: {errors:?}", sheet.name);
+		}
+		finish_sheet_batch(&mut self.styles, layered);
+		self.style_dirty();
 	}
 
 	/// Makes `root` a host and registers its sheets in order. A component
@@ -1596,8 +1852,21 @@ impl Document {
 		component: &'static str,
 		sheets: impl IntoIterator<Item = &'s Sheet>,
 	) {
+		let mut groups = Groups::default();
+		let mut added = false;
+		let mut layered = false;
 		for sheet in sheets {
-			let errors = self.add_component_sheet(component, sheet);
+			if self
+				.styles
+				.component_sheets
+				.contains(&(component, sheet.name))
+			{
+				continue;
+			}
+			let (errors, sheet_layered) =
+				self.register_compiled_in(Some(component), sheet, &mut groups);
+			added = true;
+			layered |= sheet_layered;
 			if !errors.is_empty() {
 				tracing::warn!(
 					component,
@@ -1606,6 +1875,10 @@ impl Document {
 					"component stylesheet has parse errors"
 				);
 			}
+		}
+		if added {
+			finish_sheet_batch(&mut self.styles, layered);
+			self.style_dirty();
 		}
 		self.set_attr(root, "data-component", component);
 	}
@@ -1635,17 +1908,33 @@ impl Document {
 		component: Option<&'static str>,
 		sheet: &Sheet,
 	) -> Vec<css::ParseError> {
-		let &Sheet { name, css, .. } = sheet;
+		let mut groups = Groups::default();
+		let (errors, layered) = self.register_compiled_in(component, sheet, &mut groups);
+		finish_sheet_batch(&mut self.styles, layered);
+		self.style_dirty();
+		errors
+	}
+
+	/// Registers one compiled sheet into the current batch without clearing
+	/// scope caches, re-ordering cascade layers or dirtying styles.
+	fn register_compiled_in(
+		&mut self,
+		component: Option<&'static str>,
+		sheet: &Sheet,
+		groups: &mut Groups,
+	) -> (Vec<css::ParseError>, bool) {
+		let &Sheet { name, css, compiled, .. } = sheet;
 		let (origin, file) = (SheetOrigin::Author, sheet.file());
 		let binding = component.map_or(Binding::Document, |host| Binding::Component(host, name));
-		let errors = if let (Some(read), Some(path)) = (&self.styles.sheet_reader, &file)
+		if let (Some(read), Some(path)) = (&self.styles.sheet_reader, &file)
 			&& let Some(source) = read(path)
 			&& source != css
 		{
 			let (parsed, errors) = binding.parse(name, &source);
 			let clean = errors.is_empty();
-			add_parsed(
+			let layered = insert_parsed(
 				&mut self.styles,
+				groups,
 				name,
 				source.into(),
 				parsed,
@@ -1655,23 +1944,21 @@ impl Document {
 				binding,
 				clean,
 			);
-			errors
+			(errors, layered)
 		} else {
-			add_parsed(
+			let layered = insert_compiled(
 				&mut self.styles,
+				groups,
 				name,
-				css.into(),
-				sheet.compiled.clone(),
+				css,
+				compiled,
 				origin,
 				None,
 				file,
 				binding,
-				true,
 			);
-			Vec::new()
-		};
-		self.style_dirty();
-		errors
+			(Vec::new(), layered)
+		}
 	}
 
 	/// Replaces every author sheet named `name` (a built-in or an earlier
@@ -1734,6 +2021,8 @@ impl Document {
 		mut read: impl FnMut(&Path) -> Result<String, E>,
 	) -> Vec<Reload<E>> {
 		let mut reloads = Vec::new();
+		let mut reloaded = false;
+		let mut layered = false;
 		for at in 0..self.styles.sheets.len() {
 			let record = &self.styles.sheets[at];
 			let Some(file) = record.file.clone() else {
@@ -1753,8 +2042,10 @@ impl Document {
 			let slot = Some(old.slot);
 			let (origin, old_file) = (old.origin, old.file);
 			let clean = errors.is_empty();
-			add_parsed(
+			let mut groups = Groups::default();
+			layered |= insert_parsed(
 				&mut self.styles,
+				&mut groups,
 				&name,
 				src.into(),
 				sheet,
@@ -1764,9 +2055,11 @@ impl Document {
 				old.binding,
 				clean,
 			);
+			reloaded = true;
 			reloads.push(Reload { name, file, outcome: Ok(errors) });
 		}
-		if reloads.iter().any(|r| r.outcome.is_ok()) {
+		if reloaded {
+			finish_sheet_batch(&mut self.styles, layered);
 			self.style_dirty();
 		}
 		reloads
@@ -1821,6 +2114,7 @@ impl Document {
 				.is_some()
 		{
 			let mut errors = Vec::new();
+			let mut layered = false;
 			for at in 0..self.styles.sheets.len() {
 				if &*self.styles.sheets[at].name != name {
 					continue;
@@ -1833,8 +2127,10 @@ impl Document {
 						errors.push(issue);
 					}
 				}
-				add_parsed(
+				let mut groups = Groups::default();
+				layered |= insert_parsed(
 					&mut self.styles,
+					&mut groups,
 					name,
 					source.to_owned().into(),
 					parsed,
@@ -1845,6 +2141,7 @@ impl Document {
 					clean,
 				);
 			}
+			finish_sheet_batch(&mut self.styles, layered);
 			self.style_dirty();
 			return errors;
 		}
@@ -1925,6 +2222,9 @@ impl Document {
 			.partition_point(|s| s.slot < SVG_SHEET_BASE);
 		let mut end = start;
 		let mut dirty = false;
+		let mut added = false;
+		let mut layered = false;
+		let mut groups = Groups::default();
 		for (id, source) in sources {
 			let name = format!("SVG <style> {id:?}");
 			let slot =
@@ -1937,8 +2237,9 @@ impl Document {
 				self.styles.remove_sheet_at(end);
 			}
 			let (sheet, _) = css::parse_stylesheet(&source, &name);
-			add_parsed(
+			layered |= insert_parsed(
 				&mut self.styles,
+				&mut groups,
 				&name,
 				source.into(),
 				sheet,
@@ -1949,11 +2250,15 @@ impl Document {
 				true,
 			);
 			end += 1;
+			added = true;
 			dirty = true;
 		}
 		while self.styles.sheets.len() > end {
 			self.styles.remove_sheet_at(end);
 			dirty = true;
+		}
+		if added {
+			finish_sheet_batch(&mut self.styles, layered);
 		}
 		if dirty {
 			self.style_dirty();
@@ -2063,6 +2368,11 @@ impl Document {
 	}
 }
 
+/// Maximum matched rules for which [`match_rules`] deduplicates repeated
+/// `(rule, pseudo)` hits inline via the 64-bit rule-pointer bloom filter
+/// instead of falling back to [`merge_duplicates`].
+const INLINE_DEDUP_LIMIT: usize = 64;
+
 /// Collects into `out` (cleared first) the rules matching element `node`
 /// (and its pseudo-elements), deduplicated per rule and sorted in ascending
 /// cascade priority.
@@ -2077,6 +2387,8 @@ pub(super) fn match_rules(doc: &Document, node: NodeId, bloom: &Bloom, out: &mut
 	let active_scopes = index.active_scopes(doc, node);
 	let mut contexts = Contexts::for_walk(&index.scope_cache, doc);
 	let env = doc.media_env();
+	let mut seen_rules = 0u64;
+	let mut maybe_dup = false;
 	index.selectors.each(doc, node, |bucket| {
 		bucket.each_matching(&active_scopes, |entry| {
 			let Some(proximity) =
@@ -2087,6 +2399,22 @@ pub(super) fn match_rules(doc: &Document, node: NodeId, bloom: &Bloom, out: &mut
 			let rule = &entry.rule;
 			let selector = &rule.selectors[usize::from(entry.selector)];
 			note(&doc.styles, rule);
+			let addr = Rc::as_ptr(rule).addr() as u64;
+			let ptr_bit = 1u64 << (((addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58);
+			if seen_rules & ptr_bit != 0 {
+				if !maybe_dup && out.len() <= INLINE_DEDUP_LIMIT {
+					if let Some(existing) = out
+						.iter_mut()
+						.find(|m| Rc::ptr_eq(&m.rule, rule) && m.pseudo == selector.pseudo_element)
+					{
+						existing.specificity = existing.specificity.max(selector.specificity);
+						return;
+					}
+				} else {
+					maybe_dup = true;
+				}
+			}
+			seen_rules |= ptr_bit;
 			out.push(Matched {
 				rule: Rc::clone(rule),
 				specificity: selector.specificity,
@@ -2096,9 +2424,21 @@ pub(super) fn match_rules(doc: &Document, node: NodeId, bloom: &Bloom, out: &mut
 			});
 		});
 	});
-	if out.len() > 1 {
+	if maybe_dup && out.len() > 1 {
 		merge_duplicates(out);
-		out.sort_unstable_by_key(|m| (m.key(), m.seq));
+	}
+	match out.len() {
+		0 | 1 => {},
+		2 => {
+			if (out[0].key(), out[0].seq) > (out[1].key(), out[1].seq) {
+				out.swap(0, 1);
+			}
+		},
+		_ => {
+			if !out.is_sorted_by_key(|m| (m.key(), m.seq)) {
+				out.sort_unstable_by_key(|m| (m.key(), m.seq));
+			}
+		},
 	}
 }
 
@@ -2461,5 +2801,101 @@ mod tests {
 
 		doc.remove_sheet("scopes.css");
 		assert!(doc.styles.index.scopes.is_empty());
+	}
+
+	#[test]
+	fn batched_style_slices_preserve_layers_scopes_and_static_buffers() {
+		const FIRST: Sheet = crate::css!(
+			"first.css",
+			"@layer base, theme;
+			 @layer theme { .card { opacity: 0.75 } }
+			 @scope (.box) { .item { opacity: 0.25 } }"
+		);
+		const SECOND: Sheet = crate::css!(
+			"second.css",
+			"@layer base { .card { opacity: 0.25 } }
+			 @scope (.box) { .item { opacity: 0.5 } }"
+		);
+		let mut doc = Document::new();
+		doc.add_style_slices(&[&[FIRST], &[SECOND]]);
+
+		let body = doc.body();
+		let card = div(&mut doc, body, "card");
+		let scope_box = div(&mut doc, body, "box");
+		let item = div(&mut doc, scope_box, "item");
+		restyle(&mut doc);
+
+		// `theme` declared after `base` beats `base` even though `second.css`
+		// came later in the batch.
+		assert!((opacity(&doc, card) - 0.75).abs() < 1e-4);
+		// Shared `@scope (.box)` keeps cascade order and shares one `Conditions`
+		// Rc.
+		assert!((opacity(&doc, item) - 0.5).abs() < 1e-4);
+		let first_rules = &doc.styles.sheets[doc.styles.sheets.len() - 2].rules;
+		let second_rules = &doc.styles.sheets[doc.styles.sheets.len() - 1].rules;
+		assert!(Rc::ptr_eq(
+			first_rules[1].conditions.as_ref().unwrap(),
+			second_rules[1].conditions.as_ref().unwrap(),
+		));
+		// Static compiled buffers stay shared without detaching.
+		assert!(std::ptr::eq(
+			first_rules[0].source.as_slice(),
+			FIRST.compiled.rules.as_slice()[0].selectors.as_slice(),
+		));
+		assert!(std::ptr::eq(
+			first_rules[0].declarations(),
+			FIRST.compiled.rules.as_slice()[0].declarations.as_slice(),
+		));
+	}
+
+	#[test]
+	fn match_rules_deduplicates_multi_selector_and_pseudo_matches_with_cascade_order() {
+		let mut doc = Document::new();
+		doc.remove_sheet("ua.css");
+		let errors = doc.add_sheet(
+			"dedup.css",
+			"\
+			.a, div.a { opacity: 0.75 }
+			.b { opacity: 0.25 }
+			:is(.a, .b) { opacity: 0.5 }
+			.a, .a::before { opacity: 0.9 }",
+		);
+		assert!(errors.is_empty(), "{errors:?}");
+		let body = doc.body();
+		let node = div(&mut doc, body, "a");
+		doc.add_class(node, "b");
+		restyle(&mut doc);
+
+		// `.a, div.a` merges to `div.a` specificity (0,1,1) and beats `.a`
+		// (0,1,0) and `:is(.a, .b)` (0,1,0).
+		assert!((opacity(&doc, node) - 0.75).abs() < 1e-4);
+		let matched = &doc.nodes[node].style.cache.matched;
+		// Four rules, with the fourth matching both the element and `::before`
+		// -> 5 distinct `(rule, pseudo)` matches, strictly in cascade order.
+		assert_eq!(matched.len(), 5);
+		assert!(matched.is_sorted_by_key(|m| (m.key(), m.seq)));
+	}
+
+	#[test]
+	fn match_rules_falls_back_cleanly_past_inline_dedup_limit() {
+		use std::fmt::Write as _;
+
+		let mut css = String::new();
+		for i in 0..70 {
+			let value = 0.1 + i as f32 * 0.01;
+			let _ = writeln!(css, ".a, div.a {{ opacity: {value:.3} }}");
+		}
+		let mut doc = Document::new();
+		doc.remove_sheet("ua.css");
+		let errors = doc.add_sheet("many.css", &css);
+		assert!(errors.is_empty(), "{errors:?}");
+		let body = doc.body();
+		let node = div(&mut doc, body, "a");
+		restyle(&mut doc);
+
+		let matched = &doc.nodes[node].style.cache.matched;
+		assert_eq!(matched.len(), 70);
+		assert!(matched.is_sorted_by_key(|m| (m.key(), m.seq)));
+		assert!((opacity(&doc, node) - 0.79).abs() < 1e-3);
 	}
 }

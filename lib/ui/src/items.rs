@@ -2513,23 +2513,38 @@ fn fill(doc: &mut Document, c: NodeId) -> bool {
 	}
 	// Walk the existing children alongside the desired order. On a jump,
 	// slots rebound in order already stand where they belong.
-	let mut at = doc.children(c).len();
+	let mut at = match doc.children(c).last() {
+		Some(&last) if doc.nodes[last].pseudo == Some(crate::css::PseudoElement::After) => {
+			doc.children(c).len() - 1
+		},
+		_ => doc.children(c).len(),
+	};
 	let mut next = None;
 	for (i, el) in order.rev() {
-		if at > 0 && doc.children(c)[at - 1] == el {
+		let children = doc.children(c);
+		if at > 0 && children[at - 1] == el {
 			at -= 1;
 		} else {
-			if !(window.contains(&i) && ready.contains(&i)) {
+			let kept = (window.contains(&i) && old.get(i - window.start) == Some(&el))
+				|| old_held
+					.binary_search_by_key(&i, |&(index, _)| index)
+					.is_ok_and(|p| old_held[p].1 == el);
+			if let Some(pos) = kept
+				.then(|| children[..at].iter().rposition(|&n| n == el))
+				.flatten()
+			{
+				at = pos;
+			} else {
 				doc.insert_before(c, el, next);
-			}
-			// Inserting a detached element lands at `at`; moving an attached
-			// one or skipping to an overlapping row can change that position.
-			if doc.children(c).get(at) != Some(&el) {
-				at = doc
-					.children(c)
-					.iter()
-					.position(|&n| n == el)
-					.expect("mounted child");
+				// Inserting a detached element lands at `at`; moving an attached
+				// one or skipping to an overlapping row can change that position.
+				let children = doc.children(c);
+				if children.get(at) != Some(&el) {
+					at = children
+						.iter()
+						.rposition(|&n| n == el)
+						.expect("mounted child");
+				}
 			}
 		}
 		next = Some(el);

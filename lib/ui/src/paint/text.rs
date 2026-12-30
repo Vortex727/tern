@@ -119,6 +119,15 @@ impl TextInk {
 		!self.resolved.shadows.is_empty()
 	}
 
+	/// Whether `style` declares any text shadow or positive text stroke.
+	fn has_effects(style: &ComputedStyle) -> bool {
+		if matches!(style.get(Property::TextShadow), Value::Shadows(list) if !list.is_empty()) {
+			return true;
+		}
+		let width = style.px(Property::WebkitTextStrokeWidth, 0.0);
+		width > 0.0 && width.is_finite()
+	}
+
 	fn outsets(&self) -> gfx::Insets {
 		let mut offsets = gfx::Insets::ZERO;
 		for shadow in &self.resolved.shadows {
@@ -306,7 +315,7 @@ pub(super) struct InlineCache {
 	/// Stable document structure at preparation; scroll and timed repaints
 	/// can change the content generation without changing paragraph geometry.
 	structure:       Option<u64>,
-	paragraphs:      Vec<ParagraphInfo>,
+	paragraphs:      SmallVec<[ParagraphInfo; 1]>,
 	paint:           RefCell<Vec<ParagraphPaint>>,
 	/// The content generation and structure `paint` last held at a paint.
 	/// Once the layout matches, either may hold across scroll and timed paints.
@@ -533,6 +542,9 @@ impl ParagraphPaint {
 	/// Resets invalidated paint against the published paragraph. Otherwise
 	/// marks the [`Self::positional`] spans for resolving again.
 	fn prepare(&mut self, inline: &layout::InlineLayout, reaching: bool) {
+		if self.ready && !reaching && self.memos.is_empty() && self.positional.is_empty() {
+			return;
+		}
 		// Reach can change without a relayout or a paint invalidation.
 		let count = if reaching { inline.spans.len() } else { 0 };
 		if self.memos.len() != count {
@@ -544,15 +556,20 @@ impl ParagraphPaint {
 			}
 			return;
 		}
-		self.spans.clear();
+		let span_count = inline.spans.len();
 		// A label needs just two large slots (holder and text). Use
 		// amortized growth only if the paragraph later gains spans.
 		if self.spans.capacity() == 0 {
-			self.spans.reserve_exact(inline.spans.len());
+			self.spans.reserve_exact(span_count);
 		}
-		self
-			.spans
-			.resize_with(inline.spans.len(), SpanInfo::default);
+		let existing = self.spans.len().min(span_count);
+		for span in &mut self.spans[..existing] {
+			span.ready = false;
+		}
+		self.spans.truncate(span_count);
+		if self.spans.len() < span_count {
+			self.spans.resize_with(span_count, SpanInfo::default);
+		}
 		self.positional.clear();
 		self.line_runs.clear();
 		self.runs.clear();
@@ -560,23 +577,19 @@ impl ParagraphPaint {
 		self.glyphs.clear();
 		self.shadow_runs.clear();
 		self.replay.clear();
-		let total_runs: usize = inline.paragraph.lines.iter().map(|l| l.runs.len()).sum();
-		let total_glyphs: usize = inline
-			.paragraph
-			.lines
-			.iter()
-			.flat_map(|l| &l.runs)
-			.map(|r| r.glyphs.len())
-			.sum();
-		self.line_runs.reserve(inline.paragraph.lines.len());
-		self.runs.reserve(total_runs);
-		self.glyphs.reserve(total_glyphs);
-		for line in &inline.paragraph.lines {
-			self.line_runs.push(self.runs.len() as u32);
-			self
-				.runs
-				.resize(self.runs.len() + line.runs.len(), RunPaint::UNBAKED);
+		let lines = &inline.paragraph.lines;
+		self.line_runs.reserve(lines.len());
+		let mut total_runs = 0usize;
+		let mut total_glyphs = 0usize;
+		for line in lines {
+			self.line_runs.push(total_runs as u32);
+			total_runs += line.runs.len();
+			for run in &line.runs {
+				total_glyphs += run.glyphs.len();
+			}
 		}
+		self.runs.resize(total_runs, RunPaint::UNBAKED);
+		self.glyphs.reserve(total_glyphs);
 		self.ready = true;
 	}
 
@@ -702,6 +715,7 @@ impl ParagraphInfo {
 		inline_elements(doc, root, inline, &mut self.nodes);
 		let (mut top, mut bottom, mut grow) = (f32::INFINITY, f32::NEG_INFINITY, 0.0_f32);
 		let (mut previous, mut height) = (f32::NEG_INFINITY, 0.0_f32);
+		let mut max_size = f32::NEG_INFINITY;
 		self.ordered = true;
 		let vertical = inline.paragraph.writing_mode.is_vertical();
 		self.ordered &= !vertical;
@@ -715,23 +729,41 @@ impl ParagraphInfo {
 			if vertical {
 				top = top.min(0.0);
 				bottom = bottom.max(line.width);
+				for run in &line.runs {
+					top = top.min(run.x);
+					bottom = bottom.max(run.x + run.width);
+					max_size = max_size.max(run.size);
+				}
 			} else {
 				top = top.min(line.y.min(line.y + line.height));
 				bottom = bottom.max(line.y.max(line.y + line.height));
-			}
-			for run in &line.runs {
-				if vertical {
-					top = top.min(run.x);
-					bottom = bottom.max(run.x + run.width);
+				for run in &line.runs {
+					max_size = max_size.max(run.size);
 				}
-				grow = grow.max(reach(run.size));
 			}
+		}
+		if max_size.is_finite() {
+			grow = grow.max(reach(max_size));
 		}
 		self.effect_outsets = gfx::Insets::ZERO;
 		self.has_shadows = false;
+		let mut root_checked = false;
+		let mut last_style: Option<NodeId> = None;
 		for &span in &inline.spans {
 			let style = span_style_id(doc, root, span);
+			if style == root && span != root {
+				if root_checked {
+					continue;
+				}
+				root_checked = true;
+			} else if last_style == Some(style) && span != root {
+				continue;
+			}
+			last_style = Some(style);
 			let computed = &doc.node(style).style.computed;
+			if !TextInk::has_effects(computed) {
+				continue;
+			}
 			let ink = TextInk::with_color(computed, span_color(doc, root, span, computed));
 			self.effect_outsets = self.effect_outsets.max(ink.outsets());
 			self.has_shadows |= ink.has_shadows();
@@ -745,15 +777,16 @@ impl ParagraphInfo {
 		let percent_base = doc.node(root).layout.width;
 		for &el in &self.nodes {
 			let en = doc.node(el);
-			let style = &*en.style.computed;
-			if convert::hidden(style) || !decorated(style) {
+			let look = Look::of_node(en);
+			if look.hidden() || !(look.background() || look.shadows() || look.border()) {
 				continue;
 			}
+			let style = &*en.style.computed;
 			// Fragments reach past the content area by the padding and border.
 			let (widths, padding) = inline_insets(style, percent_base);
 			self.reads_width |= reads_percent_base(style);
 			let edges = padding.vertical() + widths.vertical();
-			let spill = Look::of_node(en).spill as f32;
+			let spill = look.spill as f32;
 			grow = grow.max(edges + spill + reach(style.font_size()));
 			let start = self.rects.len();
 			self.rects.extend(inline.span_rects(el));
@@ -851,8 +884,12 @@ fn prepared(doc: &Document, root: NodeId, painting: bool) -> Ref<'_, InlineCache
 	// Exact capacity: most holders have one paragraph, which amortized
 	// growth would give room for four.
 	if !current {
-		paragraphs.reserve_exact(count.saturating_sub(paragraphs.len()));
-		paragraphs.resize_with(count, ParagraphInfo::default);
+		if paragraphs.len() < count {
+			paragraphs.reserve_exact(count - paragraphs.len());
+			paragraphs.resize_with(count, ParagraphInfo::default);
+		} else {
+			paragraphs.truncate(count);
+		}
 		for (info, inline) in paragraphs.iter_mut().zip(
 			n.layout
 				.inline
@@ -865,14 +902,24 @@ fn prepared(doc: &Document, root: NodeId, painting: bool) -> Ref<'_, InlineCache
 		*inline_revision = n.layout.inline_revision;
 		*built = generation;
 		*at = structure;
-		*reads = painting.then(|| Reads {
-			inner: n.paint.inner,
-			style: Rc::clone(&n.style.computed),
-			width: paragraphs
+		if painting {
+			let width = paragraphs
 				.iter()
 				.any(|info| info.reads_width)
-				.then_some(n.layout.width),
-		});
+				.then_some(n.layout.width);
+			match reads {
+				Some(r) if Rc::ptr_eq(&r.style, &n.style.computed) => {
+					r.inner = n.paint.inner;
+					r.width = width;
+				},
+				_ => {
+					*reads =
+						Some(Reads { inner: n.paint.inner, style: Rc::clone(&n.style.computed), width });
+				},
+			}
+		} else {
+			*reads = None;
+		}
 	} else if kept {
 		*built = generation;
 	}
@@ -985,7 +1032,7 @@ pub fn paint_inline(
 		.zip(&cache.paragraphs)
 		.zip(paints.iter_mut())
 	{
-		paragraph(e, root, inline, info, baked, bx, by, g, view);
+		paragraph(e, root, is_field, inline, info, baked, bx, by, g, view);
 	}
 	if doc.extensions.reach() != 0 {
 		extension::paint_inline(&mut InlinePaintCx {
@@ -1181,9 +1228,11 @@ pub fn hit_span(doc: &Document, root: NodeId, bx: f32, by: f32, p: gfx::Vec2) ->
 /// are in its line boxes), decoration fragments and glyph runs.
 /// Spans and glyph runs are resolved and baked into `baked` on first paint
 /// and re-emitted from it while they hold (see the [module](self) docs).
+#[expect(clippy::too_many_arguments, reason = "paragraph paint context")]
 fn paragraph(
 	e: &mut Emitter<'_>,
 	root: NodeId,
+	is_field: bool,
 	inline: &layout::InlineLayout,
 	info: &ParagraphInfo,
 	baked: &mut ParagraphPaint,
@@ -1213,12 +1262,18 @@ fn paragraph(
 		decorate_inline(e, info, para.writing_mode.is_vertical(), bx, by, view);
 	}
 	let doc = e.doc;
-	let highlighted = highlighted(doc, root, inline);
-	if !e.outside_capture(root) {
+	let highlighted = if !is_field && doc.text_highlights.is_empty() {
+		SmallVec::new()
+	} else {
+		highlighted(doc, root, inline)
+	};
+	if (!highlighted.is_empty() || is_field || e.selection.is_some()) && !e.outside_capture(root) {
 		for atoms in &highlighted {
 			atoms.backgrounds(e, para, dx, dy);
 		}
-		selections(e, root, inline, dx, dy);
+		if is_field || e.selection.is_some() {
+			selections(e, root, inline, dx, dy);
+		}
 	}
 	if para.writing_mode.is_vertical() {
 		vertical_paragraph(
@@ -1895,8 +1950,9 @@ impl RunPen {
 		}
 		let y_key = [top.to_bits(), info.pad.to_bits(), scale.to_bits(), oy.to_bits()];
 		if bake.y != Some(y_key) {
+			let base = top + info.pad;
 			for (out, glyph) in out.iter_mut().zip(&run.glyphs) {
-				out.y = e.snap_y(top + info.pad + glyph.y);
+				out.y = e.snap_y(base + glyph.y);
 			}
 			bake.y = Some(y_key);
 		}
@@ -2720,21 +2776,6 @@ fn inline_geom(
 		padding,
 		lines: None,
 	}
-}
-
-/// Whether an inline element paints any box decoration.
-fn decorated(style: &ComputedStyle) -> bool {
-	style.color(Property::BackgroundColor).a() > 0.0
-		|| matches!(style.get(Property::BackgroundImage), Value::Images(l) if l.iter().any(|i| *i != crate::css::Image::None))
-		|| !convert::shadows(style).is_empty()
-		|| [
-			Property::BorderTopStyle,
-			Property::BorderRightStyle,
-			Property::BorderBottomStyle,
-			Property::BorderLeftStyle,
-		]
-		.iter()
-		.any(|p| !matches!(style.keyword(*p), Some(Keyword::None | Keyword::Hidden) | None))
 }
 
 /// Lists the inline elements of paragraph `inline` of IFC root `root` (the

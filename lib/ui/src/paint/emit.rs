@@ -42,6 +42,7 @@
 
 use std::{
 	cell::{Cell, OnceCell},
+	collections::hash_map::Entry,
 	ops::Range,
 	rc::Rc,
 	sync::Arc,
@@ -272,7 +273,7 @@ pub(super) enum Capture<'a> {
 }
 
 impl Capture<'_> {
-	pub(super) fn root(self) -> Option<NodeId> {
+	pub(super) const fn root(self) -> Option<NodeId> {
 		match self {
 			Self::Only(subject) => Some(subject.node),
 			Self::Except(_) => None,
@@ -512,6 +513,7 @@ impl<'a> Emitter<'a> {
 		// Recorded windows and barriers are rare: while none exists no push can
 		// be a fragment root, so the per-push map borrow can be skipped entirely.
 		let any_fragments = !self.doc.paint.fragments.borrow().is_empty();
+		let has_value_slots = !self.doc.anim.value_slots.is_empty();
 		while at < range.end {
 			let index = at;
 			let item = plan.items[index];
@@ -584,7 +586,10 @@ impl<'a> Emitter<'a> {
 						at = end;
 						continue;
 					}
-					if self.listing.depth != 0 && self.doc.anim.value_slots.forces_space(node) {
+					if self.listing.depth != 0
+						&& has_value_slots
+						&& self.doc.anim.value_slots.forces_space(node)
+					{
 						self.listing.blocked = true;
 					}
 					let transform = space.map(|s| plan.spaces[s as usize].transform);
@@ -838,7 +843,9 @@ impl<'a> Emitter<'a> {
 	/// the cached raster serves every value the slot takes.
 	fn screen(&self, plan: &Plan, node: NodeId, space: Option<u32>) -> Option<Mat4> {
 		space
-			.filter(|_| !self.doc.anim.value_slots.forces_space(node))
+			.filter(|_| {
+				self.doc.anim.value_slots.is_empty() || !self.doc.anim.value_slots.forces_space(node)
+			})
 			.map(|s| plan.spaces[s as usize].to_viewport)
 	}
 
@@ -849,8 +856,19 @@ impl<'a> Emitter<'a> {
 		let Compositing { mut layer, coverage } = effect;
 		let to_screen = to_screen.map(|m| self.local.map_or(m, |local| local * m));
 		let (scale, offset, snap) = self.raster(node, &layer, to_screen);
-		if let Some(d) = snap {
-			layer.transform = Mat4::from_translation(d.extend(0.0)) * layer.transform;
+		if let Some(d) = snap
+			&& d != Vec2::ZERO
+		{
+			if layer.transform.x_axis.w == 0.0
+				&& layer.transform.y_axis.w == 0.0
+				&& layer.transform.z_axis.w == 0.0
+				&& layer.transform.w_axis.w == 1.0
+			{
+				layer.transform.w_axis.x += d.x;
+				layer.transform.w_axis.y += d.y;
+			} else {
+				layer.transform = Mat4::from_translation(d.extend(0.0)) * layer.transform;
+			}
 		}
 		let raster = |layer: &mut gfx::Layer| {
 			layer.set_raster_grid(scale, offset);
@@ -864,7 +882,7 @@ impl<'a> Emitter<'a> {
 				let mut input = gfx::Layer::new(coverage.source);
 				input.filters = std::mem::take(&mut layer.filters);
 				input.clip = layer.clip;
-				input.shape = layer.shape.clone();
+				input.shape.clone_from(&layer.shape);
 				input.backdrop_scope = gfx::BackdropScope::Isolate;
 				raster(&mut input);
 				input
@@ -874,7 +892,7 @@ impl<'a> Emitter<'a> {
 				behind.backdrop = std::mem::take(&mut layer.backdrop);
 				behind.backdrop_shape = layer.backdrop_shape;
 				behind.clip = layer.clip;
-				behind.shape = layer.shape.clone();
+				behind.shape.clone_from(&layer.shape);
 				raster(&mut behind);
 				behind
 			});
@@ -1039,7 +1057,7 @@ impl<'a> Emitter<'a> {
 		let (origin, space) = if let Some(t) = translation {
 			// Nothing to composite: the fragment lands at the translation,
 			// its box snapping from there as from a layer's local origin.
-			if self.raster.remove(&node).is_some() {
+			if !self.raster.is_empty() && self.raster.remove(&node).is_some() {
 				*self.raster_revision += 1;
 			}
 			self.snap = t;
@@ -1642,11 +1660,11 @@ impl<'a> Emitter<'a> {
 			return;
 		}
 		let cull = self.cull && cullable(doc, node, n);
-		if let Some(v) = view.filter(|_| cull) {
-			if outside(&snapped.local().raw().outset(look.spill as f32), &v) {
-				self.mark_culled();
-				return;
-			}
+		if let Some(v) = view.filter(|_| cull)
+			&& outside(&snapped.local().raw().outset(look.spill as f32), &v)
+		{
+			self.mark_culled();
+			return;
 		}
 		let style = &*n.style.computed;
 		let g = snapped.geometry(doc, node);
@@ -1768,16 +1786,23 @@ impl<'a> Emitter<'a> {
 			return Compositing { layer, coverage: None };
 		}
 		let border = snapped.local().raw();
+		let look = Look::of_node(n);
+		let moves = look.moves();
 		let svg = n.tag() == Some(crate::Tag::Svg);
-		let masked = super::look::has_mask(style)
+		let masked = !moves
+			&& super::look::has_mask(style)
 			&& !(svg && background::svg_content_mask(style))
-			&& background::ring_width(doc, node, Look::of_node(n)).is_none();
-		let clip_id = match style.get(Property::ClipPath) {
-			crate::css::Value::Url(url) if !svg => stencil_svg::units::parse_href_id(url),
-			_ => None,
+			&& background::ring_width(doc, node, look).is_none();
+		let clip_id = if moves || svg {
+			None
+		} else {
+			match style.get(Property::ClipPath) {
+				crate::css::Value::Url(url) => stencil_svg::units::parse_href_id(url),
+				_ => None,
+			}
 		};
 		let box_ = (masked || clip_id.is_some()).then(|| snapped.geometry(doc, node));
-		let filter = convert::has_filters(style, Property::Filter);
+		let filter = look.filter() && convert::has_filters(style, Property::Filter);
 		let svg_clip = clip_id.and_then(|id| super::svg::fragment_clip(self, node, id, border));
 		let bounded = masked && background::mask_clips_to_box(style);
 		let source = if bounded && !filter {
@@ -1804,19 +1829,27 @@ impl<'a> Emitter<'a> {
 			layer.transform = m;
 		}
 		layer.opacity = convert::opacity(style);
-		layer.slot = doc.anim.value_slots.get(node).map(|s| s.id);
-		layer.shape = super::filters::layer_shape(self.doc, node, style, w, h);
-		let (allocation, output) = super::svg::fragment_filter(
-			self,
-			node,
-			Property::Filter,
-			border,
-			source,
-			&mut layer.filters,
-		);
+		if !doc.anim.value_slots.is_empty() {
+			layer.slot = doc.anim.value_slots.get(node).map(|s| s.id);
+		}
+		layer.shape = look
+			.shape
+			.and_then(|_| super::filters::layer_shape(self.doc, node, style, w, h));
+		let (allocation, output) = if look.filter() {
+			super::svg::fragment_filter(
+				self,
+				node,
+				Property::Filter,
+				border,
+				source,
+				&mut layer.filters,
+			)
+		} else {
+			(source, None)
+		};
 		// A hidden element or ancestor of an isolated capture paints no
 		// backdrop. Descendants still take its filters, opacity and mask.
-		if !convert::hidden(style) && !self.outside_capture(node) {
+		if !moves && !look.hidden() && !self.outside_capture(node) {
 			let backdrop_bounds = layer.shape.as_ref().map_or(border, gfx::ShapeSet::bounds);
 			super::svg::fragment_filter(
 				self,
@@ -1863,7 +1896,7 @@ impl<'a> Emitter<'a> {
 		layer.bounds = coverage.as_ref().map_or(allocation, |c| c.bounds);
 		// A sensing element reads where its backdrop filter would (or its
 		// border box), hidden or not: what lies behind it is still there.
-		if self.capture.is_none() {
+		if !moves && self.capture.is_none() {
 			layer.sense = crate::sense::request(doc, node, style);
 		}
 		if !layer.backdrop.is_empty() || layer.sense.is_some() {
@@ -1905,7 +1938,11 @@ impl<'a> Emitter<'a> {
 			}
 		}
 		layer.mask = mask;
-		layer.blend = convert::blend(style);
+		layer.blend = if look.blends() {
+			convert::blend(style)
+		} else {
+			gfx::BlendMode::Normal
+		};
 		Compositing { layer, coverage }
 	}
 
@@ -1935,33 +1972,50 @@ impl<'a> Emitter<'a> {
 		to_screen: Option<Mat4>,
 	) -> (f32, Vec2, Option<Vec2>) {
 		let Some(to_screen) = to_screen else {
-			if self.raster.remove(&node).is_some() {
+			if !self.raster.is_empty() && self.raster.remove(&node).is_some() {
 				*self.raster_revision += 1;
 			}
 			return (self.scale, self.offset, None);
 		};
-		let prev = self.raster.get(&node).copied();
+		let top = self.clips.layers.is_empty()
+			&& self.local.is_none()
+			&& self.bound.is_none()
+			&& self.capture.is_none()
+			&& self.scale == self.device
+			&& self.offset == Vec2::ZERO;
+		let doc = self.doc;
+		let device = self.device;
+		let cur_scale = self.scale;
+		let local_none = self.local.is_none();
+		let entry = self.raster.entry(node);
+		let prev = match &entry {
+			Entry::Occupied(e) => Some(*e.get()),
+			Entry::Vacant(_) => None,
+		};
 		let super::order::Sampling { density: scale, ideal, moving, translation } =
 			super::order::Sampling::of(
-				self.scale,
-				self.device,
+				cur_scale,
+				device,
 				&layer.transform,
 				&layer.bounds,
 				to_screen,
 				prev.as_ref(),
 			);
-		self.settling |= moving;
 		// Only a move: a new density alone takes the exact grid at once.
 		let moved = prev.is_some_and(|r| {
 			moving
-				&& r.device == self.device
+				&& r.device == device
 				&& r.scale == scale
 				&& (r.translation - translation).abs().max_element() > 1e-3
 		});
-		let snap = if moved {
-			self.snap(node, layer, &to_screen, scale)
+		let snap = if moved && top && scale == device {
+			snap_layer(doc, device, node, layer, &to_screen)
 		} else {
 			None
+		};
+		let near = |a: f32, b: f32| {
+			let d = (a - b).abs();
+			d.min(1.0 - d) <= 1e-3
 		};
 		let offset = match prev {
 			// Snapped onto device pixels: texels already are.
@@ -1971,61 +2025,58 @@ impl<'a> Emitter<'a> {
 			Some(r) if moving && r.scale == scale => r.offset,
 			Some(r) if r.scale == scale => {
 				// At rest: align texels with device pixels (once).
-				let exact = grid_offset(&to_screen, scale, self.device);
-				let near = |a: f32, b: f32| {
-					let d = (a - b).abs();
-					d.min(1.0 - d) <= 1e-3
-				};
+				let exact = grid_offset(&to_screen, scale, device);
 				if near(exact[0], r.offset[0]) && near(exact[1], r.offset[1]) {
 					r.offset
 				} else {
 					exact
 				}
 			},
-			_ => grid_offset(&to_screen, scale, self.device),
+			_ => grid_offset(&to_screen, scale, device),
 		};
+		let shift = snap.filter(|d| (d * device).abs().max_element() > 1e-3);
+		let needs_settle = moving
+			&& (shift.is_some()
+				|| (scale != ideal && gfx::raster_scale(ideal, device, Some(scale), true) != scale)
+				|| (snap.is_none() && {
+					let exact = grid_offset(&to_screen, scale, device);
+					!near(exact[0], offset[0]) || !near(exact[1], offset[1])
+				}));
+		self.settling |= needs_settle;
 		let raster = super::Raster {
 			ideal,
 			scale,
 			offset,
 			translation,
 			moving,
-			device: self.device,
-			screen: self.local.is_none().then_some(to_screen),
+			device,
+			screen: local_none.then_some(to_screen),
 		};
-		if prev != Some(raster) {
-			self.raster.insert(node, raster);
+		let grid_changed = match prev {
+			Some(p) => {
+				p.scale != raster.scale
+					|| p.offset != raster.offset
+					|| p.moving != raster.moving
+					|| p.device != raster.device
+					|| p.screen.is_some() != raster.screen.is_some()
+			},
+			None => true,
+		};
+		match entry {
+			Entry::Occupied(mut e) => {
+				let slot = e.get_mut();
+				if *slot != raster {
+					*slot = raster;
+				}
+			},
+			Entry::Vacant(e) => {
+				e.insert(raster);
+			},
+		}
+		if grid_changed {
 			*self.raster_revision += 1;
 		}
-		(scale, offset, snap)
-	}
-
-	/// The CSS px that put moving `layer` of `node` (local → viewport
-	/// `to_screen`, raster `scale`) on whole device pixels when it moves
-	/// snapped ([`Self::raster`]): its parent is the root surface, so its
-	/// transform is `to_screen` and the translation it adds is the one that
-	/// shows and that the scene's damage and cache hashes see.
-	fn snap(&self, node: NodeId, layer: &gfx::Layer, to_screen: &Mat4, scale: f32) -> Option<Vec2> {
-		let top = self.clips.layers.is_empty()
-			&& self.local.is_none()
-			&& self.bound.is_none()
-			&& self.capture.is_none()
-			&& self.scale == self.device
-			&& self.offset == Vec2::ZERO
-			&& scale == self.device;
-		if !top
-			|| !Look::of_node(self.doc.node(node)).moves()
-			|| self.doc.paint.is_fragment(node)
-			|| !layer.transform.abs_diff_eq(*to_screen, 1e-4)
-		{
-			return None;
-		}
-		let (sx, sy, tx, ty) = gfx::axis_aligned(to_screen)?;
-		if sx != 1.0 || sy != 1.0 {
-			return None;
-		}
-		let at = Vec2::new(tx, ty) * self.device;
-		Some((at.round() - at) / self.device)
+		(scale, offset, shift)
 	}
 
 	/// Snaps a horizontal CSS px coordinate of the current layer to its
@@ -2480,7 +2531,7 @@ impl<'a> Emitter<'a> {
 					.premultiply()
 					.lerp(fg.premultiply(), 0.35)
 					.unpremultiply();
-				let radii = gfx::Radii::all((policy.thumb + 2.0) * 0.5);
+				let radii = gfx::Radii::all(f32::midpoint(policy.thumb, 2.0));
 				self
 					.scene
 					.fill(thumb, radii, &gfx::Paint::Solid(stronger.fade(alpha)));
@@ -3232,6 +3283,32 @@ fn parent_clip(doc: &Document, node: NodeId, parent: NodeId) -> Option<gfx::Rect
 /// Snaps a CSS px coordinate to the device pixel grid.
 pub fn snap(v: f32, scale: f32) -> f32 {
 	(v * scale).round() / scale
+}
+
+/// The CSS px that put moving `layer` of `node` (local → viewport
+/// `to_screen`, raster scale == `device`) on whole device pixels when it moves
+/// snapped ([`Emitter::raster`]): its parent is the root surface, so its
+/// transform is `to_screen` and the translation it adds is the one that
+/// shows and that the scene's damage and cache hashes see.
+fn snap_layer(
+	doc: &Document,
+	device: f32,
+	node: NodeId,
+	layer: &gfx::Layer,
+	to_screen: &Mat4,
+) -> Option<Vec2> {
+	if !Look::of_node(doc.node(node)).moves()
+		|| doc.paint.is_fragment(node)
+		|| !layer.transform.abs_diff_eq(*to_screen, 1e-4)
+	{
+		return None;
+	}
+	let (sx, sy, tx, ty) = gfx::axis_aligned(to_screen)?;
+	if sx != 1.0 || sy != 1.0 {
+		return None;
+	}
+	let at = Vec2::new(tx, ty) * device;
+	Some((at.round() - at) / device)
 }
 
 /// Texel-grid offset for a layer composited through `to_screen` (local →

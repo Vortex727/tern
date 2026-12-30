@@ -1075,6 +1075,9 @@ struct Prepared {
 	white_space:  WhiteSpace,
 	/// Only text and spaces, with no tabs, inline objects or forced breaks.
 	plain:        bool,
+	/// Whether any cluster triggers a forced line break (`\n` or UAX #14
+	/// mandatory break).
+	forced:       bool,
 	/// First text item (paragraph strut and ellipsis style).
 	first_text:   Option<usize>,
 	/// Paragraph embedding level when the text has bidi content.
@@ -1112,6 +1115,12 @@ impl Shaped {
 	/// Min- and max-content widths without laying out lines or placing glyphs.
 	pub const fn intrinsic_widths(&self) -> (f32, f32) {
 		self.widths
+	}
+
+	/// Whether the shaped content has no bidi levels and no forced line breaks,
+	/// so an unwrapped layout produces at most one unidirectional LTR line.
+	pub const fn is_single_ltr_line(&self) -> bool {
+		self.prepared.level.is_none() && !self.prepared.forced
 	}
 
 	/// Takes the sizes of the atomic boxes and floats in `items`, the items
@@ -1551,6 +1560,8 @@ impl Prepared {
 						let bytes = &ranges[index].bytes;
 						text_chars += if bytes.len() >= 4096 {
 							1024
+						} else if text[bytes.clone()].is_ascii() {
+							bytes.len()
 						} else {
 							text[bytes.clone()].chars().count()
 						};
@@ -1672,36 +1683,72 @@ impl Prepared {
 					white: false,
 				}),
 				InlineItem::Text { text: source, .. } => {
-					for (offset, grapheme) in xutf::grapheme_indices_str(&text[range.clone()]) {
-						let start = range.start + offset;
-						let end = start + grapheme.len();
-						let orig = if let Some(at) = offsets {
-							let next = if end < range.end {
-								map[at + offset + grapheme.len()]
+					let slice = &text[range.clone()];
+					if slice.is_ascii() && !slice.as_bytes().contains(&b'\r') {
+						// Every ASCII byte without CR is its own UAX #29 grapheme
+						// cluster.
+						for (offset, &byte) in slice.as_bytes().iter().enumerate() {
+							let start = range.start + offset;
+							let orig = if let Some(at) = offsets {
+								let next = if start + 1 < range.end {
+									map[at + offset + 1]
+								} else {
+									source.len() as u32
+								};
+								(map[at + offset], next)
 							} else {
-								source.len() as u32
+								(offset as u32, (offset + 1) as u32)
 							};
-							(map[at + offset], next)
-						} else {
-							(offset as u32, (offset + grapheme.len()) as u32)
-						};
-						starts.push(start as u32);
-						clusters.push(Cluster {
-							item: index as u32,
-							orig,
-							width: 0.0,
-							glyphs: (0, 0),
-							run: u32::MAX,
-							kind: match grapheme {
-								"\n" => Kind::Newline,
-								"\t" => Kind::Tab,
-								" " => Kind::Space,
-								_ => Kind::Text,
-							},
-							brk: Break::None,
-							level: 0,
-							white: false,
-						});
+							starts.push(start as u32);
+							clusters.push(Cluster {
+								item: index as u32,
+								orig,
+								width: 0.0,
+								glyphs: (0, 0),
+								run: u32::MAX,
+								kind: match byte {
+									b'\n' => Kind::Newline,
+									b'\t' => Kind::Tab,
+									b' ' => Kind::Space,
+									_ => Kind::Text,
+								},
+								brk: Break::None,
+								level: 0,
+								white: false,
+							});
+						}
+					} else {
+						for (offset, grapheme) in xutf::grapheme_indices_str(slice) {
+							let start = range.start + offset;
+							let end = start + grapheme.len();
+							let orig = if let Some(at) = offsets {
+								let next = if end < range.end {
+									map[at + offset + grapheme.len()]
+								} else {
+									source.len() as u32
+								};
+								(map[at + offset], next)
+							} else {
+								(offset as u32, (offset + grapheme.len()) as u32)
+							};
+							starts.push(start as u32);
+							clusters.push(Cluster {
+								item: index as u32,
+								orig,
+								width: 0.0,
+								glyphs: (0, 0),
+								run: u32::MAX,
+								kind: match grapheme {
+									"\n" => Kind::Newline,
+									"\t" => Kind::Tab,
+									" " => Kind::Space,
+									_ => Kind::Text,
+								},
+								brk: Break::None,
+								level: 0,
+								white: false,
+							});
+						}
 					}
 				},
 			}
@@ -1786,6 +1833,10 @@ impl Prepared {
 			assign_levels(&mut clusters, &bidi_starts, text, base);
 		}
 		let text_clusters = clusters.len() - non_text;
+		let has_forced = forced
+			&& clusters
+				.iter()
+				.any(|c| c.kind == Kind::Newline || (c.brk == Break::Mandatory && c.kind != Kind::Box));
 		let mut prepared = Self {
 			clusters,
 			// Bidi always uses positioned glyphs. Other paragraphs may not
@@ -1800,6 +1851,7 @@ impl Prepared {
 			items: infos,
 			white_space: para.white_space,
 			plain: non_text == 0 && !has_tabs && !forced,
+			forced: has_forced,
 			first_text,
 			level: level.map(|base| base.number()),
 			writing_mode: para.writing_mode,
@@ -1881,32 +1933,60 @@ impl Prepared {
 			let before = starts[range.start] as usize;
 			let after = starts[range.end] as usize;
 			segments.clear();
+			let primary_ascii = fonts.covers_latin(info.primary, " ");
 			if !mode.is_vertical()
 				&& self.level.is_none()
-				&& fonts.covers_latin(info.primary, &text[before..after])
+				&& primary_ascii
+				&& text[before..after]
+					.bytes()
+					.all(|b| (0x20..=0x7e).contains(&b))
 			{
 				segments.push((range, info.primary, false));
 			} else {
-				fonts.resolve_chain(style, &mut chain);
-				let mut face = chain[0];
-				let mut font = info.primary;
+				let mut chain_resolved = false;
+				let mut last_face: Option<(Resolved, u32)> = None;
+				let bytes = text.as_bytes();
 				for index in range {
 					let cluster = &self.clusters[index];
-					let start = starts[index] as usize;
-					let grapheme = &text[start..starts[index + 1] as usize];
-					let found = fonts.face_for_cluster(&chain, grapheme, style, false);
 					if matches!(cluster.kind, Kind::Newline | Kind::Tab) {
 						continue;
 					}
-					if found != face {
-						face = found;
-						font = fonts.instance(found, style);
-					}
+					let start = starts[index] as usize;
+					let end = starts[index + 1] as usize;
+					let is_ascii_byte = end - start == 1 && (0x20..=0x7e).contains(&bytes[start]);
+					let font = if primary_ascii
+						&& (is_ascii_byte
+							|| (!mode.is_vertical()
+								&& self.level.is_none()
+								&& fonts.covers_latin(info.primary, &text[start..end])))
+					{
+						info.primary
+					} else {
+						if !chain_resolved {
+							fonts.resolve_chain(style, &mut chain);
+							chain_resolved = true;
+							last_face = Some((chain[0], info.primary));
+						}
+						let grapheme = &text[start..end];
+						let found = fonts.face_for_cluster(&chain, grapheme, style, false);
+						match last_face {
+							Some((prev, prev_font)) if prev == found => prev_font,
+							_ => {
+								let resolved = if found == chain[0] {
+									info.primary
+								} else {
+									fonts.instance(found, style)
+								};
+								last_face = Some((found, resolved));
+								resolved
+							},
+						}
+					};
 					let upright = mode.is_vertical()
 						&& info
 							.axes
 							.orientation
-							.upright(mode, grapheme, &text[before..start]);
+							.upright(mode, &text[start..end], &text[before..start]);
 					if let Some((previous, previous_font, orientation)) = segments.last_mut()
 						&& previous.end == index
 						&& *previous_font == font
@@ -4128,10 +4208,14 @@ impl Paragraph {
 	/// along the line differ among the stops of a run in one band.
 	pub fn logical_span_boxes(&self, line: usize) -> impl Iterator<Item = (u32, Rect)> + '_ {
 		let range = self.lines.get(line).map_or(0..0, |l| l.stops.clone());
-		let first = self
-			.stop_bands
-			.partition_point(|b| b.start <= range.start)
-			.saturating_sub(1);
+		let first = if self.stop_bands.len() <= 1 {
+			0
+		} else {
+			self
+				.stop_bands
+				.partition_point(|b| b.start <= range.start)
+				.saturating_sub(1)
+		};
 		let mut bands = &self.stop_bands[first..];
 		let (start, end) = (range.start as usize, range.end as usize);
 		let mut at = start;
@@ -4587,4 +4671,66 @@ fn hit_bidi(stops: &[Stop], x: f32) -> (u32, usize) {
 		last = stop;
 	}
 	(last.span, last.right_offset() as usize)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{InlineItem, ParagraphStyle, WhiteSpace, layout_shaped, shape};
+	use crate::{
+		bidi::Direction,
+		fonts::{Family, FontSystem, TextStyle},
+	};
+
+	fn geist_fonts() -> (FontSystem, TextStyle) {
+		let mut fonts = FontSystem::new();
+		fonts
+			.add_face(
+				"Geist",
+				&std::path::Path::new("tests/fixtures").join("GeistVariable.ttf"),
+				(100.0, 900.0),
+				false,
+			)
+			.unwrap();
+		let style = TextStyle {
+			families: vec![Family::Named("Geist".to_owned())],
+			size: 15.0,
+			..TextStyle::default()
+		};
+		(fonts, style)
+	}
+
+	#[test]
+	fn single_ltr_line_distinguishes_plain_forced_and_bidi() {
+		let (mut fonts, style) = geist_fonts();
+		let item =
+			|s: &str| [InlineItem::Text { text: s.to_owned(), style: style.clone(), span: 0 }];
+		let plain = ParagraphStyle::default();
+		assert!(shape(&mut fonts, &item("hello world 123"), &plain).is_single_ltr_line());
+
+		let pre = ParagraphStyle { white_space: WhiteSpace::Pre, ..plain.clone() };
+		assert!(shape(&mut fonts, &item("single line"), &pre).is_single_ltr_line());
+		assert!(!shape(&mut fonts, &item("line 1\nline 2"), &pre).is_single_ltr_line());
+
+		let rtl = ParagraphStyle { direction: Direction::Rtl, ..plain.clone() };
+		assert!(!shape(&mut fonts, &item("hello"), &rtl).is_single_ltr_line());
+		assert!(!shape(&mut fonts, &item("hello שלום"), &plain).is_single_ltr_line());
+	}
+
+	#[test]
+	fn mixed_script_and_multiline_ascii_runs_preserve_shaping_and_combining_marks() {
+		let (mut fonts, style) = geist_fonts();
+		let para = ParagraphStyle { white_space: WhiteSpace::Pre, ..ParagraphStyle::default() };
+		let items = [InlineItem::Text {
+			text: "AV fi -> 12.34\nnaïve — e\u{0301} 56.78".to_owned(),
+			style,
+			span: 0,
+		}];
+		let shaped = shape(&mut fonts, &items, &para);
+		let laid = layout_shaped(&mut fonts, &shaped, &items, None, &para);
+		assert_eq!(laid.lines.len(), 2);
+		assert!(laid.lines[0].width > 0.0);
+		assert!(laid.lines[1].width > 0.0);
+		assert!(!laid.lines[0].runs.is_empty());
+		assert!(!laid.lines[1].runs.is_empty());
+	}
 }

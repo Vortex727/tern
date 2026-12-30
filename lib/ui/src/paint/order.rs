@@ -181,9 +181,23 @@ impl Sampling {
 		screen: Mat4,
 		previous: Option<&super::Raster>,
 	) -> Self {
-		let stretch = gfx::raster_stretch(transform, bounds);
+		let stretch = if transform.x_axis.w == 0.0
+			&& transform.y_axis.w == 0.0
+			&& transform.w_axis.w == 1.0
+			&& transform.x_axis.y == 0.0
+			&& transform.y_axis.x == 0.0
+		{
+			let s = transform.x_axis.x.abs().max(transform.y_axis.y.abs());
+			if s.is_finite() && s > 0.0 { s } else { 1.0 }
+		} else {
+			gfx::raster_stretch(transform, bounds)
+		};
 		let ideal = parent * stretch;
-		let translation = screen.w_axis.project().truncate();
+		let translation = if screen.w_axis.w == 1.0 {
+			Vec2::new(screen.w_axis.x, screen.w_axis.y)
+		} else {
+			screen.w_axis.project().truncate()
+		};
 		let moving = previous.is_some_and(|r| r.moved(ideal, translation));
 		let density = if stretch == 1.0 {
 			parent
@@ -316,8 +330,9 @@ enum Outcome {
 	/// A pure translation, folded into the origin and snapping origin of
 	/// geometry `.0`.
 	Folded(u32),
-	/// A transform that opens space `.0`.
-	Space(u32),
+	/// A transform that opens coordinate space `space` with local geometry
+	/// `local`.
+	Space { space: u32, local: u32 },
 }
 
 /// Inputs to [`Plan::matrix`] for a transformed stacking context.
@@ -467,16 +482,33 @@ struct Sig {
 impl Sig {
 	/// What the order reads of `node` (`n`, whose style looks like `look`).
 	fn new(doc: &Document, node: NodeId, n: &Node, look: Look, blends: &Blends) -> Self {
-		let fragment = doc.paint.is_fragment(node);
+		let any_fragments = !doc.paint.fragments.borrow().is_empty();
+		let has_slots = !doc.anim.value_slots.is_empty();
+		Self::new_with(doc, node, n, look, blends, any_fragments, has_slots)
+	}
+
+	/// [`Self::new`] with pre-checked document-wide fragment and value-slot
+	/// presence so per-node loops skip empty `RefCell` borrows and map lookups.
+	fn new_with(
+		doc: &Document,
+		node: NodeId,
+		n: &Node,
+		look: Look,
+		blends: &Blends,
+		any_fragments: bool,
+		has_slots: bool,
+	) -> Self {
+		let fragment = any_fragments && doc.paint.is_fragment(node);
 		let descendant_blends = (fragment || look.isolates()) && blends.descendants(doc, node);
 		let records = fragment && !descendant_blends;
-		let slotted = slotted(doc, node);
-		let transform_slot = doc.anim.value_slots.forces_space(node);
+		let slotted = has_slots && doc.anim.value_slots.forces_layer(node);
+		let transform_slot = has_slots && doc.anim.value_slots.forces_space(node);
 		let mut order = look.order();
 		if slotted {
 			// A held slot keeps these decisions across animated samples.
 			order.set_slotted(transform_slot);
 		}
+		let clip = look.clip();
 		Self {
 			look: order,
 			has_box: n.layout.has_box,
@@ -486,7 +518,8 @@ impl Sig {
 			// Hidden and clip share Look's clip/scroll bits, but only hidden
 			// is a sticky scrollport. A change must patch and reindex the
 			// descendant dependencies, not merely replay their old inputs.
-			scroll_container: geometry::is_scroll_container(&n.style.computed),
+			scroll_container: look.scrolls()
+				|| ((clip[0] || clip[1]) && geometry::is_scroll_container(&n.style.computed)),
 			effects: !order.transform() && local_effects(doc, node, &look, records),
 			blends: descendant_blends,
 			ring: super::background::ring_width(doc, node, look).is_some(),
@@ -496,9 +529,15 @@ impl Sig {
 	}
 
 	/// What the order reads of `node` now.
-	fn of(doc: &Document, node: NodeId, blends: &Blends) -> Self {
+	fn of_with(
+		doc: &Document,
+		node: NodeId,
+		blends: &Blends,
+		any_fragments: bool,
+		has_slots: bool,
+	) -> Self {
 		let n = doc.node(node);
-		Self::new(doc, node, n, Look::of_node(n), blends)
+		Self::new_with(doc, node, n, Look::of_node(n), blends, any_fragments, has_slots)
 	}
 }
 
@@ -1367,14 +1406,17 @@ fn stacks(doc: &Document, node: NodeId, look: &Look, effects: bool) -> bool {
 /// ([`crate::retention::Recording::Fragment`]) and a box promising motion
 /// ([`Look::moves`]).
 fn local_effects(doc: &Document, node: NodeId, look: &Look, records: bool) -> bool {
-	look.local_space || look.moves() || doc.anim.value_slots.forces_space(node) || records
+	look.local_space
+		|| look.moves()
+		|| (!doc.anim.value_slots.is_empty() && doc.anim.value_slots.forces_space(node))
+		|| records
 }
 
 /// Whether a value slot animates `node` ([`crate::anim`]): it stacks and keeps
 /// a layer of its own, whatever its current opacity or transform, so the
 /// order does not change as the animated values pass `1` or `none`.
 fn slotted(doc: &Document, node: NodeId) -> bool {
-	doc.anim.value_slots.forces_layer(node)
+	!doc.anim.value_slots.is_empty() && doc.anim.value_slots.forces_layer(node)
 }
 
 /// Whether `node` (`n`, looking like `look`) folds its opacity into its
@@ -1904,15 +1946,17 @@ impl Plan {
 		changed: &[NodeId],
 	) -> Result<(), SmallVec<[NodeId; 8]>> {
 		let affected = self.invalidate_blends(doc);
+		let any_fragments = !doc.paint.fragments.borrow().is_empty();
+		let has_slots = !doc.anim.value_slots.is_empty();
 		let ok = changed
 			.iter()
 			.copied()
 			.chain(affected.iter().copied())
 			.all(|node| {
-				self
-					.recs
-					.get(node)
-					.is_none_or(|rec| !doc.contains(node) || rec.sig == Sig::of(doc, node, &self.blends))
+				self.recs.get(node).is_none_or(|rec| {
+					!doc.contains(node)
+						|| rec.sig == Sig::of_with(doc, node, &self.blends, any_fragments, has_slots)
+				})
 			});
 		if ok { Ok(()) } else { Err(affected) }
 	}
@@ -1954,9 +1998,12 @@ impl Plan {
 		{
 			self.replayed = 0;
 		}
+		let has_extents = !self.extents.get_mut().is_empty();
 		for node in changed {
 			self.dependencies.schedule_node(node);
-			self.unbound(doc, node);
+			if has_extents {
+				self.unbound(doc, node);
+			}
 		}
 		self.propagate(doc);
 		self.misfits.is_empty()
@@ -1971,9 +2018,12 @@ impl Plan {
 	/// A decision no longer fitting lists its decider in [`Plan::misfits`].
 	fn settle(&mut self, doc: &Document, changed: &[NodeId]) {
 		self.dependencies.begin();
+		let has_extents = !self.extents.get_mut().is_empty();
 		for &node in changed {
 			self.dependencies.schedule_node(node);
-			self.unbound(doc, node);
+			if has_extents {
+				self.unbound(doc, node);
+			}
 		}
 		for &(geo, prior) in &self.prior_geos {
 			if self.geos[geo as usize] != prior {
@@ -1999,6 +2049,7 @@ impl Plan {
 	/// lists its decider in [`Plan::misfits`].
 	fn propagate(&mut self, doc: &Document) {
 		self.shown = None;
+		let any_fragments = !doc.paint.fragments.borrow().is_empty();
 		while let Some(at) = self.dependencies.next() {
 			let step = self.steps[at as usize];
 			// Painted from its scroller too: no wrapper's filter or layer
@@ -2022,11 +2073,8 @@ impl Plan {
 			}
 			let output = match step {
 				Step::Place { geo, .. } | Step::Follow { geo, .. } => Some(geo),
-				Step::Transform { outcome: Outcome::Folded(geo), .. } => Some(geo),
-				Step::Transform { transform, outcome: Outcome::Space(_) } => self
-					.recs
-					.get(self.transforms[transform as usize].node)
-					.map(|r| r.slots.local),
+				Step::Transform { outcome: Outcome::Folded(geo), .. }
+				| Step::Transform { outcome: Outcome::Space { local: geo, .. }, .. } => Some(geo),
 				_ => None,
 			};
 			// A leaf still needs its new geometry, but with no steps
@@ -2034,11 +2082,15 @@ impl Plan {
 			let output = output.filter(|&geo| self.dependencies.geos[geo as usize] != NONE);
 			let old_geo = output.map(|geo| self.geos[geo as usize]);
 			let space = match step {
-				Step::Transform { outcome: Outcome::Space(space), .. } => Some(space),
+				Step::Transform { outcome: Outcome::Space { space, .. }, .. }
+					if self.dependencies.spaces[space as usize] != NONE =>
+				{
+					Some(space)
+				},
 				_ => None,
 			};
 			let old_space = space.map(|space| self.spaces[space as usize]);
-			if !self.run(doc, step) {
+			if !self.run_step(doc, step, any_fragments) {
 				let node = self.decider(step);
 				self.misfits.push(node);
 			}
@@ -2613,6 +2665,12 @@ impl Plan {
 	/// Computes what `step` produces from the document and the results of the
 	/// steps before it. `false` when the result no longer fits the order.
 	fn run(&mut self, doc: &Document, step: Step) -> bool {
+		let any_fragments = !doc.paint.fragments.borrow().is_empty();
+		self.run_step(doc, step, any_fragments)
+	}
+
+	/// [`Self::run`] with a pre-checked document-wide fragment presence flag.
+	fn run_step(&mut self, doc: &Document, step: Step, any_fragments: bool) -> bool {
 		match step {
 			Step::Place { node, geo, base, parent, scroll: scroller, sticky } => {
 				let l = &doc.node(node).layout;
@@ -2643,7 +2701,8 @@ impl Plan {
 				true
 			},
 			Step::Transform { transform, outcome } => {
-				let records = self.records_subtree(doc, self.transforms[transform as usize].node);
+				let records =
+					any_fragments && self.records_subtree(doc, self.transforms[transform as usize].node);
 				let t = &mut self.transforms[transform as usize];
 				if !t.refresh(doc, records) {
 					return false;
@@ -2654,13 +2713,7 @@ impl Plan {
 					return false;
 				}
 				let geo = match outcome {
-					Outcome::Space(_) => {
-						let local = self
-							.recs
-							.get(t.node)
-							.expect("transformed context")
-							.slots
-							.local;
+					Outcome::Space { local, .. } => {
 						self.geos[local as usize].origin = t.local_origin(doc, records, residual);
 						local
 					},
@@ -2853,12 +2906,6 @@ impl Plan {
 
 	/// Local-to-parent matrix and the subpixel paint offset inside it.
 	fn matrix(&self, t: &Transform, scale: f32) -> (Mat4, Vec2) {
-		// The parent's perspective, in this box's outer space.
-		let persp = t.persp.map_or(Mat4::IDENTITY, |(_, parent, p)| {
-			let o = self.geos[parent as usize].origin;
-			let to = geometry::translate(o.x, o.y);
-			to * p * to.inverse()
-		});
 		// Round the layer's placement, not the layout of its contents.
 		// Otherwise a horizontal glide can change the row a baseline rounds to.
 		let outer = self.geos[t.outer as usize];
@@ -2866,7 +2913,29 @@ impl Plan {
 			geometry::snap_from(outer.origin.x, outer.snap.x, scale),
 			geometry::snap_from(outer.origin.y, outer.snap.y, scale),
 		);
-		let m = persp * geometry::translate(snapped.x, snapped.y) * t.local;
+		let translated = if snapped == Vec2::ZERO {
+			t.local
+		} else if t.local.x_axis.w == 0.0
+			&& t.local.y_axis.w == 0.0
+			&& t.local.z_axis.w == 0.0
+			&& t.local.w_axis.w == 1.0
+		{
+			let mut m = t.local;
+			m.w_axis.x += snapped.x;
+			m.w_axis.y += snapped.y;
+			m
+		} else {
+			geometry::translate(snapped.x, snapped.y) * t.local
+		};
+		// The parent's perspective, in this box's outer space.
+		let m = match t.persp {
+			None => translated,
+			Some((_, parent, p)) => {
+				let o = self.geos[parent as usize].origin;
+				let to = geometry::translate(o.x, o.y);
+				to * p * to.inverse() * translated
+			},
+		};
 		// As in Blink's CanPropagateSubpixelAccumulation, only pass the
 		// fraction through on axes that won't rotate or scale it.
 		let mut residual = outer.origin - snapped;
@@ -2887,21 +2956,33 @@ impl Plan {
 	/// Applies `matrix` to `outcome`, returning `false` if the order no
 	/// longer fits the transform.
 	fn apply(&mut self, t: &Transform, outcome: Outcome, matrix: Mat4, residual: Vec2) -> bool {
-		match (outcome, geometry::as_translation(&matrix)) {
-			(Outcome::Folded(geo), Some(offset)) if !t.force_space => {
+		match outcome {
+			Outcome::Folded(geo) => {
+				if t.force_space {
+					return false;
+				}
+				let Some(offset) = geometry::as_translation(&matrix) else {
+					return false;
+				};
 				let g = &mut self.geos[geo as usize];
 				// Equivalent to a layer with its box at `residual` and grid
 				// at zero, translated as a whole by the authored transform.
 				g.origin = offset + residual;
 				g.snap = offset;
 			},
-			(Outcome::Space(space), translation) if t.force_space || translation.is_none() => {
+			Outcome::Space { space, .. } => {
+				if !t.force_space && geometry::as_translation(&matrix).is_some() {
+					return false;
+				}
 				let parent = self.geos[t.outer as usize].space;
-				let to_viewport = self.spaces[parent as usize].to_viewport * matrix;
+				let to_viewport = if parent == 0 {
+					matrix
+				} else {
+					self.spaces[parent as usize].to_viewport * matrix
+				};
 				self.spaces[space as usize] =
 					Space { to_viewport, transform: matrix, owner: Some(t.node), parent };
 			},
-			_ => return false,
 		}
 		true
 	}
@@ -2971,13 +3052,13 @@ impl Plan {
 		}
 		self.moves = moves;
 		self.mark_misfits(doc);
+		let any_fragments = !doc.paint.fragments.borrow().is_empty();
+		let has_slots = !doc.anim.value_slots.is_empty();
 		for node in changed.iter().copied().chain(affected) {
 			if doc.contains(node)
-				&& self
-					.recs
-					.get(node)
-					.is_some_and(|rec| rec.sig != Sig::of(doc, node, &self.blends))
-			{
+				&& self.recs.get(node).is_some_and(|rec| {
+					rec.sig != Sig::of_with(doc, node, &self.blends, any_fragments, has_slots)
+				}) {
 				self.mark(doc, node, true);
 			}
 		}
@@ -3252,6 +3333,7 @@ impl Plan {
 			None
 		};
 		let mut local_origin = Vec2::ZERO;
+		let mut space_step = None;
 		if let Some(local) = local {
 			let persp = layout::layout_parent(doc, node)
 				.filter(|_| !doc.layer_root(node))
@@ -3284,7 +3366,8 @@ impl Plan {
 				);
 				space = Some(s);
 				local_origin = t.local_origin(doc, records, residual);
-				Outcome::Space(s)
+				space_step = Some(self.steps.len());
+				Outcome::Space { space: s, local: NONE }
 			};
 			self.steps.push(Step::Transform { transform, outcome });
 			self.apply(&t, outcome, matrix, residual);
@@ -3305,6 +3388,12 @@ impl Plan {
 			let border = geometry::SnappedBox::of(n, local_origin, Vec2::ZERO, doc.scale);
 			let local = Geo { origin: local_origin, border, clip, space, snap: Vec2::ZERO };
 			geo = self.geo_in(&mut rec.slots.local, local);
+			if let Some(step_index) = space_step
+				&& let Step::Transform { outcome: Outcome::Space { local, .. }, .. } =
+					&mut self.steps[step_index]
+			{
+				*local = geo;
+			}
 		}
 		let g = self.geos[geo as usize];
 		if look.basic_clip()

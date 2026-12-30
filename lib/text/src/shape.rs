@@ -9,6 +9,24 @@ use std::{
 use harfrust::{
 	Direction, Feature, ShapeOptions, ShapePlan, Tag, UnicodeBuffer, font::FontFuncs, script,
 };
+use skrifa::{
+	FontRef as SkrifaFontRef, MetadataProvider as _, Tag as SkrifaTag,
+	raw::{
+		ReadError, TableProvider as _,
+		tables::{
+			gpos::{PairPos, PositionLookup, PositionSubtables, SinglePos, ValueRecord},
+			gsub::{
+				LigatureSubstFormat1, ReverseChainSingleSubstFormat1, SingleSubst, SubstitutionLookup,
+				SubstitutionSubtables,
+			},
+			layout::{
+				ChainedSequenceContext, ClassDef, CoverageTable, FeatureList, FeatureVariations,
+				ScriptList, SequenceContext,
+			},
+		},
+		types::GlyphId16,
+	},
+};
 use smallvec::SmallVec;
 use stencil_css::values::Ligatures;
 use stencil_hash::HashMap;
@@ -39,13 +57,13 @@ const VERTICAL_KERNING: u8 = 64;
 
 /// Resolved OpenType settings and shaper mode, shared by both cache keys.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Shaping {
+pub struct Shaping {
 	flags:     u8,
 	ligatures: Ligatures,
 }
 
 impl Shaping {
-	pub(crate) fn new(style: &TextStyle) -> Self {
+	pub fn new(style: &TextStyle) -> Self {
 		let mut flags = 0;
 		if style.tabular_nums {
 			flags |= TABULAR_NUMS;
@@ -63,7 +81,7 @@ impl Shaping {
 		Self { flags, ligatures }
 	}
 
-	pub(crate) fn for_run(mut self, kerning: Kerning, upright: bool, rtl: bool) -> Self {
+	pub const fn for_run(mut self, kerning: Kerning, upright: bool, rtl: bool) -> Self {
 		self.flags |= match (kerning, upright) {
 			(Kerning::None, _) => NO_KERNING,
 			(Kerning::Normal, true) => VERTICAL_KERNING,
@@ -75,7 +93,7 @@ impl Shaping {
 		self
 	}
 
-	fn upright(mut self) -> Self {
+	const fn upright(mut self) -> Self {
 		self.flags = (self.flags & !RIGHT_TO_LEFT) | TOP_TO_BOTTOM | FONT_UNITS;
 		self
 	}
@@ -125,6 +143,58 @@ impl Entry {
 	fn payload(&self) -> usize {
 		self.text.len() + std::mem::size_of_val(&*self.glyphs)
 	}
+}
+
+/// Printable ASCII characters `0x20..=0x7E` in byte order, sliced one byte at
+/// a time to populate [`AsciiTable`] via `harfrust`.
+const ASCII_PRINTABLE: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\
+                               ]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+const _: () = assert!(ASCII_PRINTABLE.len() == 95);
+
+/// Maximum cached `(font, size_bits, mode)` ASCII lookup tables kept at once.
+const MAX_ASCII_TABLES: usize = 256;
+
+/// Lookup flag of OpenType lookups that skip base glyphs.
+const IGNORE_BASE_GLYPHS: u16 = 0x0002;
+
+/// Bitmask of ASCII digits and numeric/ticker punctuation `[0-9.,+-:%$ ]`,
+/// prioritized to survive pair-kerning conflict elimination ahead of letters.
+const NUMERIC_MASK: u128 = {
+	const CHARS: &[u8] = b"0123456789.,+-:%$ ";
+	let mut mask = 0u128;
+	let mut i = 0;
+	while i < CHARS.len() {
+		mask |= 1u128 << (CHARS[i] - 0x20);
+		i += 1;
+	}
+	mask
+};
+
+/// Cached single-character ASCII glyph lookup table for one `(font, size,
+/// mode)`.
+struct AsciiTable {
+	/// Bit `b - 0x20` is set iff byte `b` (`0x20..=0x7E`) is verified
+	/// independent of every other byte in `safe` under this font instance and
+	/// shaping mode.
+	safe:   u128,
+	/// Lazily populated single-character `(glyph_id, advance)` pairs.
+	glyphs: [Option<(u16, f32)>; 96],
+}
+
+/// Auxiliary caches for single-byte ASCII fast paths, kept boxed off the hot
+/// [`ShapeCache`] / `FontSystem::placed` cache lines.
+#[derive(Default)]
+pub struct AsciiCache {
+	/// Bitmask of printable ASCII bytes (`0x20..=0x7E`, bit `b - 0x20`)
+	/// verified independent for `(face, mode)` (no cross-glyph
+	/// GSUB/GPOS/kern/AAT interaction).
+	safe:      HashMap<(u32, Shaping), u128>,
+	/// Bitmask of printable ASCII bytes (`0x20..=0x7E`, bit `1u128 << b`)
+	/// verified GSUB-independent for `(face, mode)` (ignoring GPOS/kerning).
+	gsub_safe: HashMap<(u32, Shaping), u128>,
+	/// Single-character ASCII glyph lookup tables by `(font, size bits, mode)`.
+	tables:    HashMap<(u32, u32, Shaping), Box<AsciiTable>>,
 }
 
 /// Shaping results plus reusable harfrust state.
@@ -224,6 +294,29 @@ impl ShapeCache {
 }
 
 impl FontSystem {
+	/// Returns a bitmask indexed by ASCII byte `b` (`0x20..=0x7E`, bit
+	/// `1u128 << b`) of printable ASCII bytes verified GSUB-independent under
+	/// `(font, style)` (no AAT `morx`/`mort`, no active multi-glyph,
+	/// contextual, or alternate GSUB substitution covering the byte's glyph).
+	/// GPOS and kerning are ignored.
+	pub fn ascii_gsub_safe(&mut self, font: u32, style: &TextStyle) -> u128 {
+		let Some(instance) = self.fonts.get(font as usize) else {
+			return 0;
+		};
+		let face_id = instance.face;
+		let mode = Shaping::new(style);
+		let ascii = self.ascii.get_or_insert_default();
+		if let Some(&safe) = ascii.gsub_safe.get(&(face_id, mode)) {
+			return safe;
+		}
+		let face = &self.faces[face_id as usize];
+		let safe = SkrifaFontRef::from_index(&face.data, face.index)
+			.ok()
+			.map_or(0, |parsed| compute_ascii_gsub_safe(&parsed, mode));
+		ascii.gsub_safe.insert((face_id, mode), safe);
+		safe
+	}
+
 	/// Appends the glyphs of `text` shaped with instance `font` at `size` CSS
 	/// px; clusters are byte offsets into `text`.
 	pub(crate) fn shape(
@@ -278,6 +371,134 @@ impl FontSystem {
 		consume(scratch);
 	}
 
+	/// Fast path for printable ASCII runs whose characters are verified
+	/// independent under `(face, mode)` (no cross-glyph GSUB, GPOS/kerning, or
+	/// AAT interaction): resolves each byte from a per-`(font, size, mode)`
+	/// lookup table without `harfrust` buffer work or whole-string `ShapeCache`
+	/// churn. Returns `true` when `out` was populated.
+	fn shape_ascii_fast(
+		&mut self,
+		font: u32,
+		size: f32,
+		mode: Shaping,
+		text: &str,
+		out: &mut Vec<ShapedGlyph>,
+	) -> bool {
+		if text.is_empty() || mode.flags & (RIGHT_TO_LEFT | TOP_TO_BOTTOM | SMALL_CAPS) != 0 {
+			return false;
+		}
+		let bytes = text.as_bytes();
+		let mut used = 0u128;
+		for &b in bytes {
+			if !(0x20..=0x7e).contains(&b) {
+				return false;
+			}
+			used |= 1u128 << (b - 0x20);
+		}
+		let face_id = self.fonts[font as usize].face;
+		let safe = if let Some(&safe) = self
+			.ascii
+			.as_ref()
+			.and_then(|ascii| ascii.safe.get(&(face_id, mode)))
+		{
+			safe
+		} else {
+			let face = &self.faces[face_id as usize];
+			let safe = SkrifaFontRef::from_index(&face.data, face.index)
+				.ok()
+				.map_or(0, |parsed| compute_ascii_safe(&parsed, mode));
+			self
+				.ascii
+				.get_or_insert_default()
+				.safe
+				.insert((face_id, mode), safe);
+			safe
+		};
+		if safe == 0 || used & !safe != 0 {
+			return false;
+		}
+		let key = (font, size.to_bits(), mode);
+		let mut missing = 0u128;
+		let ascii = self.ascii.get_or_insert_default();
+		if let Some(table) = ascii.tables.get(&key) {
+			if used & !table.safe != 0 {
+				return false;
+			}
+			let mut rem = used;
+			while rem != 0 {
+				let idx = rem.trailing_zeros() as usize;
+				rem &= rem - 1;
+				if table.glyphs[idx].is_none() {
+					missing |= 1u128 << idx;
+				}
+			}
+		} else {
+			if ascii.tables.len() >= MAX_ASCII_TABLES {
+				ascii.tables.clear();
+			}
+			ascii
+				.tables
+				.insert(key, Box::new(AsciiTable { safe, glyphs: [None; 96] }));
+			missing = used;
+		}
+		if missing != 0 {
+			type AsciiEntry = (usize, Option<(u16, f32)>);
+			let mut tmp = Vec::with_capacity(2);
+			let mut populated: SmallVec<[AsciiEntry; 16]> = SmallVec::new();
+			let mut rem = missing;
+			while rem != 0 {
+				let idx = rem.trailing_zeros() as usize;
+				rem &= rem - 1;
+				tmp.clear();
+				self.shape_with_context(
+					font,
+					size,
+					mode,
+					&ASCII_PRINTABLE[idx..=idx],
+					("", ""),
+					&mut tmp,
+				);
+				let entry = match tmp.as_slice() {
+					[g] if g.x_offset == 0.0 && g.y_offset == 0.0 => Some((g.glyph, g.advance)),
+					_ => None,
+				};
+				populated.push((idx, entry));
+			}
+			let Some(table) = self
+				.ascii
+				.as_mut()
+				.and_then(|ascii| ascii.tables.get_mut(&key))
+			else {
+				return false;
+			};
+			let mut ok = true;
+			for (idx, entry) in populated {
+				if let Some(pair) = entry {
+					table.glyphs[idx] = Some(pair);
+				} else {
+					table.safe &= !(1u128 << idx);
+					ok = false;
+				}
+			}
+			if !ok {
+				return false;
+			}
+		}
+		let Some(table) = self.ascii.as_ref().and_then(|ascii| ascii.tables.get(&key)) else {
+			return false;
+		};
+		let start = out.len();
+		out.reserve(bytes.len());
+		for (i, &b) in bytes.iter().enumerate() {
+			let Some((glyph, advance)) = table.glyphs[(b - 0x20) as usize] else {
+				out.truncate(start);
+				return false;
+			};
+			out.push(ShapedGlyph { glyph, cluster: i as u32, advance, x_offset: 0.0, y_offset: 0.0 });
+		}
+		true
+	}
+
 	fn shape_miss(
 		&mut self,
 		hash: u64,
@@ -287,9 +508,24 @@ impl FontSystem {
 		text: &str,
 		out: &mut Vec<ShapedGlyph>,
 	) {
+		if self.shape_ascii_fast(font, size, mode, text, out) {
+			return;
+		}
 		if self.shape_words(font, size, mode, text, out) {
 			return;
 		}
+		self.shape_and_cache(hash, font, size, mode, text, out);
+	}
+
+	fn shape_and_cache(
+		&mut self,
+		hash: u64,
+		font: u32,
+		size: f32,
+		mode: Shaping,
+		text: &str,
+		out: &mut Vec<ShapedGlyph>,
+	) {
 		let start = out.len();
 		self.shape_with_context(font, size, mode, text, ("", ""), out);
 		let glyphs = &out[start..];
@@ -359,7 +595,13 @@ impl FontSystem {
 		out.reserve(text.len().min(1024));
 		for word in words {
 			let at = out.len();
-			self.shape(font, size, mode, &text[word.clone()], out);
+			let slice = &text[word.clone()];
+			if let Some(hash) = self
+				.shaping
+				.lookup(font, size, mode, slice, |glyphs| out.extend_from_slice(glyphs))
+			{
+				self.shape_and_cache(hash, font, size, mode, slice, out);
+			}
 			for glyph in &mut out[at..] {
 				glyph.cluster += word.start as u32;
 			}
@@ -630,13 +872,843 @@ impl FontSystem {
 						px(pos.x_advance)
 					},
 					x_offset: px(pos.x_offset),
-					y_offset: -px(pos.y_offset),
+					y_offset: if pos.y_offset == 0 {
+						0.0
+					} else {
+						-px(pos.y_offset)
+					},
 				}),
 		);
 		if text.len() <= MAX_BUFFER_LEN && glyphs.glyph_infos().len() <= MAX_BUFFER_LEN {
 			self.shaping.buffer = Some(glyphs.clear());
 		}
 	}
+}
+
+/// Whether `value` moves or resizes a glyph (a device or variation table
+/// counts, whatever it holds).
+fn value_adjusts(value: &ValueRecord) -> bool {
+	[value.x_placement(), value.y_placement(), value.x_advance(), value.y_advance()]
+		.into_iter()
+		.any(|v| v.is_some_and(|v| v != 0))
+		|| !value.x_placement_device.get().is_null()
+		|| !value.y_placement_device.get().is_null()
+		|| !value.x_advance_device.get().is_null()
+		|| !value.y_advance_device.get().is_null()
+}
+
+/// Active lookup indices for `DFLT` default langsys, `latn` default langsys
+/// (falling back to `DFLT` when absent), any `FeatureVariations` alternates,
+/// and their sorted deduplicated union.
+struct ActiveLookups {
+	dflt:  Vec<u16>,
+	latn:  Vec<u16>,
+	var:   Vec<u16>,
+	union: Vec<u16>,
+}
+
+fn collect_active_lookups(
+	scripts: &ScriptList<'_>,
+	features: &FeatureList<'_>,
+	variations: Option<Result<FeatureVariations<'_>, ReadError>>,
+	is_active: impl Fn(SkrifaTag) -> bool,
+) -> Option<ActiveLookups> {
+	const DFLT: SkrifaTag = SkrifaTag::new(b"DFLT");
+	const LATN: SkrifaTag = SkrifaTag::new(b"latn");
+	const RAND: SkrifaTag = SkrifaTag::new(b"rand");
+	let feat_recs = features.feature_records();
+	let mut active_features: Vec<u16> = Vec::new();
+	let mut for_script = |target: SkrifaTag| -> Result<Option<Vec<u16>>, ()> {
+		let Some(rec) = scripts
+			.script_records()
+			.iter()
+			.find(|r| r.script_tag() == target)
+		else {
+			return Ok(None);
+		};
+		let script = rec.script(scripts.offset_data()).map_err(|_| ())?;
+		let Some(lang_sys) = script.default_lang_sys() else {
+			return Ok(None);
+		};
+		let lang_sys = lang_sys.map_err(|_| ())?;
+		let mut lookups = Vec::new();
+		let mut add_feature = |fidx: u16, required: bool| -> Result<(), ()> {
+			let frec = feat_recs.get(usize::from(fidx)).ok_or(())?;
+			let tag = frec.feature_tag();
+			if tag == RAND {
+				return Err(());
+			}
+			if required || is_active(tag) {
+				active_features.push(fidx);
+				let feat = frec.feature(features.offset_data()).map_err(|_| ())?;
+				for li in feat.lookup_list_indices() {
+					lookups.push(li.get());
+				}
+			}
+			Ok(())
+		};
+		let req = lang_sys.required_feature_index();
+		if req != 0xffff {
+			add_feature(req, true)?;
+		}
+		for fidx in lang_sys.feature_indices() {
+			add_feature(fidx.get(), false)?;
+		}
+		lookups.sort_unstable();
+		lookups.dedup();
+		Ok(Some(lookups))
+	};
+	let dflt = for_script(DFLT).ok()?.unwrap_or_default();
+	let latn = for_script(LATN).ok()?.unwrap_or_else(|| dflt.clone());
+	active_features.sort_unstable();
+	active_features.dedup();
+	let mut var = Vec::new();
+	if let Some(vars) = variations {
+		let vars = vars.ok()?;
+		for rec in vars.feature_variation_records() {
+			if let Some(subst) = rec.feature_table_substitution(vars.offset_data()) {
+				let subst = subst.ok()?;
+				for s in subst.substitutions() {
+					let fidx = s.feature_index();
+					if active_features.binary_search(&fidx).is_ok() {
+						let base = feat_recs
+							.get(usize::from(fidx))?
+							.feature(features.offset_data())
+							.ok()?;
+						for li in base.lookup_list_indices() {
+							var.push(li.get());
+						}
+						let alt = s.alternate_feature(subst.offset_data()).ok()?;
+						for li in alt.lookup_list_indices() {
+							var.push(li.get());
+						}
+					}
+				}
+			}
+		}
+	}
+	var.sort_unstable();
+	var.dedup();
+	let mut union = Vec::with_capacity(dflt.len() + latn.len() + var.len());
+	union.extend_from_slice(&dflt);
+	union.extend_from_slice(&latn);
+	union.extend_from_slice(&var);
+	union.sort_unstable();
+	union.dedup();
+	Some(ActiveLookups { dflt, latn, var, union })
+}
+
+fn is_active_gsub_tag(tag: SkrifaTag, mode: Shaping) -> bool {
+	let raw = tag.to_be_bytes();
+	for (feat_tag, value) in mode.ligatures.features() {
+		if feat_tag == raw {
+			return value != 0;
+		}
+	}
+	if raw == *b"tnum" {
+		return mode.flags & TABULAR_NUMS != 0;
+	}
+	if raw == *b"smcp" {
+		return mode.flags & SMALL_CAPS != 0;
+	}
+	matches!(
+		&raw,
+		b"rvrn"
+			| b"ccmp"
+			| b"locl"
+			| b"rlig"
+			| b"rclt"
+			| b"calt"
+			| b"clig"
+			| b"liga"
+			| b"ltra"
+			| b"ltrm"
+			| b"stch"
+	)
+}
+
+const fn is_active_gpos_tag(tag: SkrifaTag, mode: Shaping) -> bool {
+	let raw = tag.to_be_bytes();
+	if matches!(&raw, b"kern") {
+		return mode.flags & NO_KERNING == 0;
+	}
+	matches!(&raw, b"dist" | b"abvm" | b"blwm" | b"mark" | b"mkmk" | b"curs")
+}
+
+fn clear_covered(safe: &mut u128, glyphs: &[GlyphId16; 95], coverage: &CoverageTable<'_>) {
+	let mut rem = *safe;
+	while rem != 0 {
+		let i = rem.trailing_zeros() as usize;
+		rem &= rem - 1;
+		if coverage.get(glyphs[i]).is_some() {
+			*safe &= !(1u128 << i);
+		}
+	}
+}
+
+fn single_subst(table: &SingleSubst<'_>, glyph: GlyphId16) -> Result<Option<GlyphId16>, ReadError> {
+	match table {
+		SingleSubst::Format1(t) => {
+			if t.coverage()?.get(glyph).is_some() {
+				let delta = i32::from(t.delta_glyph_id());
+				let next = (u32::from(glyph.to_u16()).wrapping_add_signed(delta) & 0xffff) as u16;
+				Ok(Some(GlyphId16::new(next)))
+			} else {
+				Ok(None)
+			}
+		},
+		SingleSubst::Format2(t) => {
+			if let Some(idx) = t.coverage()?.get(glyph) {
+				let sub = t
+					.substitute_glyph_ids()
+					.get(usize::from(idx))
+					.ok_or(ReadError::OutOfBounds)?
+					.get();
+				Ok(Some(sub))
+			} else {
+				Ok(None)
+			}
+		},
+	}
+}
+
+fn gid_in_safe(safe: u128, glyphs: &[GlyphId16; 95], gid: GlyphId16) -> bool {
+	let mut rem = safe;
+	while rem != 0 {
+		let i = rem.trailing_zeros() as usize;
+		rem &= rem - 1;
+		if glyphs[i] == gid {
+			return true;
+		}
+	}
+	false
+}
+
+fn coverage_hits_safe(safe: u128, glyphs: &[GlyphId16; 95], cov: &CoverageTable<'_>) -> bool {
+	let mut rem = safe;
+	while rem != 0 {
+		let i = rem.trailing_zeros() as usize;
+		rem &= rem - 1;
+		if cov.get(glyphs[i]).is_some() {
+			return true;
+		}
+	}
+	false
+}
+
+fn class_hits_safe(
+	safe: u128,
+	glyphs: &[GlyphId16; 95],
+	class_def: &ClassDef<'_>,
+	class: u16,
+) -> bool {
+	let mut rem = safe;
+	while rem != 0 {
+		let i = rem.trailing_zeros() as usize;
+		rem &= rem - 1;
+		if class_def.get(glyphs[i]) == class {
+			return true;
+		}
+	}
+	false
+}
+
+fn clear_ligature(
+	safe: &mut u128,
+	glyphs: &[GlyphId16; 95],
+	table: &LigatureSubstFormat1<'_>,
+) -> Result<(), ReadError> {
+	let cov = table.coverage()?;
+	let sets = table.ligature_sets();
+	let snap = *safe;
+	let mut rem = snap;
+	while rem != 0 {
+		let i = rem.trailing_zeros() as usize;
+		rem &= rem - 1;
+		let Some(cov_idx) = cov.get(glyphs[i]) else {
+			continue;
+		};
+		let set = sets.get(usize::from(cov_idx))?;
+		for lig in set.ligatures().iter() {
+			let lig = lig?;
+			if lig
+				.component_glyph_ids()
+				.iter()
+				.all(|g| gid_in_safe(snap, glyphs, g.get()))
+			{
+				*safe &= !(1u128 << i);
+				break;
+			}
+		}
+	}
+	Ok(())
+}
+
+fn clear_seq_context(
+	safe: &mut u128,
+	glyphs: &[GlyphId16; 95],
+	ctx: &SequenceContext<'_>,
+) -> Result<(), ReadError> {
+	let snap = *safe;
+	match ctx {
+		SequenceContext::Format1(t) => {
+			let cov = t.coverage()?;
+			let sets = t.seq_rule_sets();
+			let mut rem = snap;
+			while rem != 0 {
+				let i = rem.trailing_zeros() as usize;
+				rem &= rem - 1;
+				let Some(cov_idx) = cov.get(glyphs[i]) else {
+					continue;
+				};
+				let Some(set) = sets.get(usize::from(cov_idx)) else {
+					continue;
+				};
+				let set = set?;
+				for rule in set.seq_rules().iter() {
+					let rule = rule?;
+					if rule
+						.input_sequence()
+						.iter()
+						.all(|g| gid_in_safe(snap, glyphs, g.get()))
+					{
+						*safe &= !(1u128 << i);
+						break;
+					}
+				}
+			}
+		},
+		SequenceContext::Format2(t) => {
+			let cov = t.coverage()?;
+			let class_def = t.class_def()?;
+			let sets = t.class_seq_rule_sets();
+			let mut rem = snap;
+			while rem != 0 {
+				let i = rem.trailing_zeros() as usize;
+				rem &= rem - 1;
+				if cov.get(glyphs[i]).is_none() {
+					continue;
+				}
+				let c0 = class_def.get(glyphs[i]);
+				let Some(set) = sets.get(usize::from(c0)) else {
+					continue;
+				};
+				let set = set?;
+				for rule in set.class_seq_rules().iter() {
+					let rule = rule?;
+					if rule
+						.input_sequence()
+						.iter()
+						.all(|c| class_hits_safe(snap, glyphs, &class_def, c.get()))
+					{
+						*safe &= !(1u128 << i);
+						break;
+					}
+				}
+			}
+		},
+		SequenceContext::Format3(t) => {
+			let covs = t.coverages();
+			let mut all_hit = true;
+			for cov in covs.iter() {
+				if !coverage_hits_safe(snap, glyphs, &cov?) {
+					all_hit = false;
+					break;
+				}
+			}
+			if all_hit && let Some(first) = covs.get(0).ok() {
+				clear_covered(safe, glyphs, &first);
+			}
+		},
+	}
+	Ok(())
+}
+
+fn clear_chain_context(
+	safe: &mut u128,
+	glyphs: &[GlyphId16; 95],
+	ctx: &ChainedSequenceContext<'_>,
+) -> Result<(), ReadError> {
+	let snap = *safe;
+	match ctx {
+		ChainedSequenceContext::Format1(t) => {
+			let cov = t.coverage()?;
+			let sets = t.chained_seq_rule_sets();
+			let mut rem = snap;
+			while rem != 0 {
+				let i = rem.trailing_zeros() as usize;
+				rem &= rem - 1;
+				let Some(cov_idx) = cov.get(glyphs[i]) else {
+					continue;
+				};
+				let Some(set) = sets.get(usize::from(cov_idx)) else {
+					continue;
+				};
+				let set = set?;
+				for rule in set.chained_seq_rules().iter() {
+					let rule = rule?;
+					if rule
+						.backtrack_sequence()
+						.iter()
+						.all(|g| gid_in_safe(snap, glyphs, g.get()))
+						&& rule
+							.input_sequence()
+							.iter()
+							.all(|g| gid_in_safe(snap, glyphs, g.get()))
+						&& rule
+							.lookahead_sequence()
+							.iter()
+							.all(|g| gid_in_safe(snap, glyphs, g.get()))
+					{
+						*safe &= !(1u128 << i);
+						break;
+					}
+				}
+			}
+		},
+		ChainedSequenceContext::Format2(t) => {
+			let cov = t.coverage()?;
+			let bt_def = t.backtrack_class_def()?;
+			let in_def = t.input_class_def()?;
+			let la_def = t.lookahead_class_def()?;
+			let sets = t.chained_class_seq_rule_sets();
+			let mut rem = snap;
+			while rem != 0 {
+				let i = rem.trailing_zeros() as usize;
+				rem &= rem - 1;
+				if cov.get(glyphs[i]).is_none() {
+					continue;
+				}
+				let c0 = in_def.get(glyphs[i]);
+				let Some(set) = sets.get(usize::from(c0)) else {
+					continue;
+				};
+				let set = set?;
+				for rule in set.chained_class_seq_rules().iter() {
+					let rule = rule?;
+					if rule
+						.backtrack_sequence()
+						.iter()
+						.all(|c| class_hits_safe(snap, glyphs, &bt_def, c.get()))
+						&& rule
+							.input_sequence()
+							.iter()
+							.all(|c| class_hits_safe(snap, glyphs, &in_def, c.get()))
+						&& rule
+							.lookahead_sequence()
+							.iter()
+							.all(|c| class_hits_safe(snap, glyphs, &la_def, c.get()))
+					{
+						*safe &= !(1u128 << i);
+						break;
+					}
+				}
+			}
+		},
+		ChainedSequenceContext::Format3(t) => {
+			for cov in t.backtrack_coverages().iter() {
+				if !coverage_hits_safe(snap, glyphs, &cov?) {
+					return Ok(());
+				}
+			}
+			for cov in t.lookahead_coverages().iter() {
+				if !coverage_hits_safe(snap, glyphs, &cov?) {
+					return Ok(());
+				}
+			}
+			let inputs = t.input_coverages();
+			for cov in inputs.iter() {
+				if !coverage_hits_safe(snap, glyphs, &cov?) {
+					return Ok(());
+				}
+			}
+			if let Ok(first) = inputs.get(0) {
+				clear_covered(safe, glyphs, &first);
+			}
+		},
+	}
+	Ok(())
+}
+
+fn clear_reverse_chain(
+	safe: &mut u128,
+	glyphs: &[GlyphId16; 95],
+	table: &ReverseChainSingleSubstFormat1<'_>,
+) -> Result<(), ReadError> {
+	let snap = *safe;
+	for cov in table.backtrack_coverages().iter() {
+		if !coverage_hits_safe(snap, glyphs, &cov?) {
+			return Ok(());
+		}
+	}
+	for cov in table.lookahead_coverages().iter() {
+		if !coverage_hits_safe(snap, glyphs, &cov?) {
+			return Ok(());
+		}
+	}
+	let cov = table.coverage()?;
+	clear_covered(safe, glyphs, &cov);
+	Ok(())
+}
+
+/// Computes the bitmask of printable ASCII bytes (`0x20..=0x7E`, bit `b -
+/// 0x20`) that are verified GSUB-independent under `font` and `mode`, together
+/// with their post-`SingleSubst` glyph ids. Ignores `kern`/`kerx`/GPOS.
+#[cold]
+#[inline(never)]
+fn compute_ascii_gsub(font: &SkrifaFontRef<'_>, mode: Shaping) -> Option<(u128, [GlyphId16; 95])> {
+	const AAT_GSUB: [SkrifaTag; 2] = [SkrifaTag::new(b"morx"), SkrifaTag::new(b"mort")];
+	if AAT_GSUB.iter().any(|&t| font.table_data(t).is_some()) {
+		return Some((0, [GlyphId16::NOTDEF; 95]));
+	}
+	let charmap = font.charmap();
+	let mut glyphs = [GlyphId16::NOTDEF; 95];
+	let mut safe = 0u128;
+	for (i, ch) in ASCII_PRINTABLE.chars().enumerate() {
+		if let Some(gid) = charmap.map(ch)
+			&& let Ok(g16) = u16::try_from(gid.to_u32())
+		{
+			glyphs[i] = GlyphId16::new(g16);
+			safe |= 1u128 << i;
+		}
+	}
+	if safe == 0 {
+		return Some((0, glyphs));
+	}
+	// GSUB: trace deterministic SingleSubst in lookup order; disqualify any
+	// byte that can trigger a multi-glyph or contextual substitution.
+	if let Ok(gsub) = font.gsub() {
+		let scripts = gsub.script_list().ok()?;
+		let features = gsub.feature_list().ok()?;
+		let active = collect_active_lookups(&scripts, &features, gsub.feature_variations(), |t| {
+			is_active_gsub_tag(t, mode)
+		})?;
+		let lookups = gsub.lookup_list().ok()?;
+		for &lookup_idx in &active.union {
+			let lookup: SubstitutionLookup<'_> =
+				lookups.lookups().get(usize::from(lookup_idx)).ok()?;
+			let in_var = active.var.binary_search(&lookup_idx).is_ok();
+			let in_both = !in_var
+				&& active.dflt.binary_search(&lookup_idx).is_ok()
+				&& active.latn.binary_search(&lookup_idx).is_ok();
+			let skips_bases = lookup.lookup_flag().to_bits() & IGNORE_BASE_GLYPHS != 0;
+			match lookup.subtables().ok()? {
+				SubstitutionSubtables::Single(tables) => {
+					if skips_bases {
+						return Some((0, glyphs));
+					}
+					let mut rem = safe;
+					while rem != 0 {
+						let i = rem.trailing_zeros() as usize;
+						rem &= rem - 1;
+						for table in tables.iter() {
+							let table = table.ok()?;
+							if let Some(next) = single_subst(&table, glyphs[i]).ok()? {
+								if in_both {
+									glyphs[i] = next;
+								} else {
+									safe &= !(1u128 << i);
+								}
+								break;
+							}
+						}
+					}
+				},
+				SubstitutionSubtables::Multiple(tables) => {
+					if skips_bases {
+						return Some((0, glyphs));
+					}
+					for table in tables.iter() {
+						let cov = table.ok()?.coverage().ok()?;
+						clear_covered(&mut safe, &glyphs, &cov);
+					}
+				},
+				SubstitutionSubtables::Alternate(tables) => {
+					if skips_bases {
+						return Some((0, glyphs));
+					}
+					for table in tables.iter() {
+						let cov = table.ok()?.coverage().ok()?;
+						clear_covered(&mut safe, &glyphs, &cov);
+					}
+				},
+				SubstitutionSubtables::Ligature(tables) => {
+					for table in tables.iter() {
+						let before = safe;
+						clear_ligature(&mut safe, &glyphs, &table.ok()?).ok()?;
+						if skips_bases && safe != before {
+							return Some((0, glyphs));
+						}
+					}
+				},
+				SubstitutionSubtables::Contextual(tables) => {
+					for table in tables.iter() {
+						let before = safe;
+						clear_seq_context(&mut safe, &glyphs, &table.ok()?).ok()?;
+						if skips_bases && safe != before {
+							return Some((0, glyphs));
+						}
+					}
+				},
+				SubstitutionSubtables::ChainContextual(tables) => {
+					for table in tables.iter() {
+						let before = safe;
+						clear_chain_context(&mut safe, &glyphs, &table.ok()?).ok()?;
+						if skips_bases && safe != before {
+							return Some((0, glyphs));
+						}
+					}
+				},
+				SubstitutionSubtables::Reverse(tables) => {
+					for table in tables.iter() {
+						let before = safe;
+						clear_reverse_chain(&mut safe, &glyphs, &table.ok()?).ok()?;
+						if skips_bases && safe != before {
+							return Some((0, glyphs));
+						}
+					}
+				},
+				SubstitutionSubtables::EmptyExtension => {},
+			}
+			if safe == 0 {
+				return Some((0, glyphs));
+			}
+		}
+	} else if font.table_data(SkrifaTag::new(b"GSUB")).is_some() {
+		return Some((0, glyphs));
+	}
+	Some((safe, glyphs))
+}
+
+/// Computes the bitmask of printable ASCII bytes (`0x20..=0x7E`, bit
+/// `1u128 << b`) that are verified GSUB-independent under `font` and `mode`.
+#[cold]
+#[inline(never)]
+fn compute_ascii_gsub_safe(font: &SkrifaFontRef<'_>, mode: Shaping) -> u128 {
+	compute_ascii_gsub(font, mode).map_or(0, |(safe, _)| safe << 0x20)
+}
+
+/// Computes the bitmask of printable ASCII bytes (`0x20..=0x7E`, bit `b -
+/// 0x20`) that are verified mutually independent under `font` and `mode`: any
+/// string built solely from bytes whose bits are set shapes identically one
+/// character at a time as through `harfrust`.
+#[cold]
+#[inline(never)]
+fn compute_ascii_safe(font: &SkrifaFontRef<'_>, mode: Shaping) -> u128 {
+	compute_ascii_safe_inner(font, mode).unwrap_or(0)
+}
+
+#[cold]
+#[inline(never)]
+fn compute_ascii_safe_inner(font: &SkrifaFontRef<'_>, mode: Shaping) -> Option<u128> {
+	const LEGACY_KERN: [SkrifaTag; 2] = [SkrifaTag::new(b"kern"), SkrifaTag::new(b"kerx")];
+	if LEGACY_KERN.iter().any(|&t| font.table_data(t).is_some()) {
+		return Some(0);
+	}
+	let (mut safe, glyphs) = compute_ascii_gsub(font, mode)?;
+	if safe == 0 {
+		return Some(0);
+	}
+	// GPOS: disqualify non-pair positioning touches and build the symmetric
+	// pair-kerning conflict graph among the surviving ASCII bytes.
+	if let Ok(gpos) = font.gpos() {
+		let scripts = gpos.script_list().ok()?;
+		let features = gpos.feature_list().ok()?;
+		let active = collect_active_lookups(&scripts, &features, gpos.feature_variations(), |t| {
+			is_active_gpos_tag(t, mode)
+		})?;
+		let lookups = gpos.lookup_list().ok()?;
+		let mut kerns_with = [0u128; 95];
+		for &lookup_idx in &active.union {
+			let lookup: PositionLookup<'_> = lookups.lookups().get(usize::from(lookup_idx)).ok()?;
+			let skips_bases = lookup.lookup_flag().to_bits() & IGNORE_BASE_GLYPHS != 0;
+			match lookup.subtables().ok()? {
+				PositionSubtables::Single(tables) => {
+					for table in tables.iter() {
+						let cov = match table.ok()? {
+							SinglePos::Format1(t) => t.coverage().ok()?,
+							SinglePos::Format2(t) => t.coverage().ok()?,
+						};
+						clear_covered(&mut safe, &glyphs, &cov);
+					}
+				},
+				PositionSubtables::Pair(tables) => {
+					if skips_bases {
+						return Some(0);
+					}
+					for table in tables.iter() {
+						match table.ok()? {
+							PairPos::Format1(t) => {
+								let cov = t.coverage().ok()?;
+								let sets = t.pair_sets();
+								let mut rem_i = safe;
+								while rem_i != 0 {
+									let i = rem_i.trailing_zeros() as usize;
+									rem_i &= rem_i - 1;
+									let Some(cov_idx) = cov.get(glyphs[i]) else {
+										continue;
+									};
+									let set = sets.get(usize::from(cov_idx)).ok()?;
+									for rec in set.pair_value_records().iter() {
+										let rec = rec.ok()?;
+										if !value_adjusts(rec.value_record1())
+											&& !value_adjusts(rec.value_record2())
+										{
+											continue;
+										}
+										let second = rec.second_glyph();
+										let mut rem_j = safe;
+										while rem_j != 0 {
+											let j = rem_j.trailing_zeros() as usize;
+											rem_j &= rem_j - 1;
+											if glyphs[j] == second {
+												kerns_with[i] |= 1u128 << j;
+												kerns_with[j] |= 1u128 << i;
+											}
+										}
+									}
+								}
+							},
+							PairPos::Format2(t) => {
+								let cov = t.coverage().ok()?;
+								let class1 = t.class_def1().ok()?;
+								let class2 = t.class_def2().ok()?;
+								let records = t.class1_records();
+								let mut c2 = [0u16; 95];
+								let mut rem_j = safe;
+								while rem_j != 0 {
+									let j = rem_j.trailing_zeros() as usize;
+									rem_j &= rem_j - 1;
+									c2[j] = class2.get(glyphs[j]);
+								}
+								let mut rem_i = safe;
+								while rem_i != 0 {
+									let i = rem_i.trailing_zeros() as usize;
+									rem_i &= rem_i - 1;
+									if cov.get(glyphs[i]).is_none() {
+										continue;
+									}
+									let c1 = class1.get(glyphs[i]);
+									let row = records.get(usize::from(c1)).ok()?;
+									let c2_recs = row.class2_records();
+									let mut rem_j = safe;
+									while rem_j != 0 {
+										let j = rem_j.trailing_zeros() as usize;
+										rem_j &= rem_j - 1;
+										let pair = c2_recs.get(usize::from(c2[j])).ok()?;
+										if value_adjusts(pair.value_record1())
+											|| value_adjusts(pair.value_record2())
+										{
+											kerns_with[i] |= 1u128 << j;
+											kerns_with[j] |= 1u128 << i;
+										}
+									}
+								}
+							},
+						}
+					}
+				},
+				PositionSubtables::Cursive(tables) => {
+					if skips_bases {
+						return Some(0);
+					}
+					for table in tables.iter() {
+						let cov = table.ok()?.coverage().ok()?;
+						clear_covered(&mut safe, &glyphs, &cov);
+					}
+				},
+				PositionSubtables::MarkToBase(tables) => {
+					for table in tables.iter() {
+						let t = table.ok()?;
+						let mark = t.mark_coverage().ok()?;
+						if coverage_hits_safe(safe, &glyphs, &mark) {
+							clear_covered(&mut safe, &glyphs, &mark);
+							clear_covered(&mut safe, &glyphs, &t.base_coverage().ok()?);
+						}
+					}
+				},
+				PositionSubtables::MarkToLig(tables) => {
+					for table in tables.iter() {
+						let t = table.ok()?;
+						let mark = t.mark_coverage().ok()?;
+						if coverage_hits_safe(safe, &glyphs, &mark) {
+							clear_covered(&mut safe, &glyphs, &mark);
+							clear_covered(&mut safe, &glyphs, &t.ligature_coverage().ok()?);
+						}
+					}
+				},
+				PositionSubtables::MarkToMark(tables) => {
+					for table in tables.iter() {
+						let t = table.ok()?;
+						let mark1 = t.mark1_coverage().ok()?;
+						let mark2 = t.mark2_coverage().ok()?;
+						if coverage_hits_safe(safe, &glyphs, &mark1)
+							&& coverage_hits_safe(safe, &glyphs, &mark2)
+						{
+							clear_covered(&mut safe, &glyphs, &mark1);
+							clear_covered(&mut safe, &glyphs, &mark2);
+						}
+					}
+				},
+				PositionSubtables::Contextual(tables) => {
+					for table in tables.iter() {
+						let before = safe;
+						clear_seq_context(&mut safe, &glyphs, &table.ok()?).ok()?;
+						if skips_bases && safe != before {
+							return Some(0);
+						}
+					}
+				},
+				PositionSubtables::ChainContextual(tables) => {
+					for table in tables.iter() {
+						let before = safe;
+						clear_chain_context(&mut safe, &glyphs, &table.ok()?).ok()?;
+						if skips_bases && safe != before {
+							return Some(0);
+						}
+					}
+				},
+				PositionSubtables::EmptyExtension => {},
+			}
+			if safe == 0 {
+				return Some(0);
+			}
+		}
+		// Remove self-kerning bytes, then greedily resolve pair-kerning edges
+		// (removing non-numeric letters/symbols first so tabular digits and
+		// ticker punctuation survive).
+		let mut rem = safe;
+		while rem != 0 {
+			let i = rem.trailing_zeros() as usize;
+			rem &= rem - 1;
+			if kerns_with[i] & (1u128 << i) != 0 {
+				safe &= !(1u128 << i);
+			}
+		}
+		for pool in [safe & !NUMERIC_MASK, safe] {
+			let mut candidates = pool;
+			loop {
+				let mut worst: Option<(usize, u32)> = None;
+				let mut rem = candidates & safe;
+				while rem != 0 {
+					let i = rem.trailing_zeros() as usize;
+					rem &= rem - 1;
+					let deg = (kerns_with[i] & safe).count_ones();
+					if deg > 0 && worst.is_none_or(|(_, best)| deg > best) {
+						worst = Some((i, deg));
+					}
+				}
+				let Some((i, _)) = worst else {
+					break;
+				};
+				safe &= !(1u128 << i);
+				candidates &= !(1u128 << i);
+			}
+		}
+	} else if font.table_data(SkrifaTag::new(b"GPOS")).is_some() {
+		return Some(0);
+	}
+	Some(safe)
 }
 
 /// Whether `c` is printable ASCII or a precomposed letter of the Latin-1

@@ -19,14 +19,16 @@
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 use std::{
+	cell::RefCell,
 	ptr::{self, NonNull},
+	slice,
 	sync::LazyLock,
 };
 
-use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint};
 use objc2_core_graphics::{
-	CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
-	CGTextDrawingMode, kCGColorSpaceLinearGray,
+	CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace,
+	CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, CGTextDrawingMode, kCGColorSpaceLinearGray,
 };
 use objc2_core_text::{CTFont, CTFontOrientation, CTFontUIFontType};
 use stencil_color::Rgb8;
@@ -331,20 +333,10 @@ impl Mask {
 	}
 }
 
-/// Creates the bitmap context `mask` draws in over `pixels`: alpha-only in
+/// Creates a CoreGraphics-owned bitmap context `mask` draws in: alpha-only in
 /// linear gray for [`Mask::Thickened`], BGRA premultiplied for
 /// [`Mask::Color`], BGRX otherwise.
-///
-/// # Safety
-///
-/// `pixels` must hold `width * height * mask.bpp()` bytes and outlive the
-/// context.
-unsafe fn bitmap_context(
-	pixels: &mut [u8],
-	width: usize,
-	height: usize,
-	mask: Mask,
-) -> Option<CFRetained<CGContext>> {
+fn bitmap_context(width: usize, height: usize, mask: Mask) -> Option<CFRetained<CGContext>> {
 	let (space, info) = match mask {
 		Mask::Thickened(_) => {
 			// SAFETY: a constant CoreGraphics exports, read once.
@@ -360,18 +352,200 @@ unsafe fn bitmap_context(
 			CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0,
 		),
 	};
-	// SAFETY: the caller guarantees the buffer size and lifetime.
-	unsafe {
-		CGBitmapContextCreate(
-			pixels.as_mut_ptr().cast(),
-			width,
-			height,
-			8,
-			width * mask.bpp(),
-			Some(&space),
-			info,
-		)
+	// SAFETY: passing null data and zero bytes-per-row instructs CoreGraphics
+	// to allocate, align, and own the backing buffer for `width × height`.
+	unsafe { CGBitmapContextCreate(ptr::null_mut(), width, height, 8, 0, Some(&space), info) }
+}
+
+/// Initial side length (in device px) of each thread-local scratch bitmap.
+const SCRATCH_INIT: usize = 128;
+/// Maximum side length kept in the thread-local scratch bitmap; larger glyphs
+/// allocate a one-off surface so huge display headings do not pin memory.
+const SCRATCH_MAX: usize = 256;
+
+/// Pixel bounds of one glyph raster in glyph space and bitmap dimensions.
+#[derive(Clone, Copy)]
+struct GlyphRect {
+	left:   f64,
+	bottom: f64,
+	top:    f64,
+	width:  usize,
+	height: usize,
+}
+
+/// Background byte to fill before drawing: white for black-on-white BGRX
+/// masks, transparent zero for premultiplied BGRA and alpha-only masks.
+const fn clear_byte(mask: Mask) -> u8 {
+	match mask {
+		Mask::Color | Mask::Thickened(_) => 0x00,
+		_ => 0xff,
 	}
+}
+
+/// Reusable CoreGraphics-owned bitmap context for scratch glyph rasterization.
+struct ScratchSurface {
+	context:        CFRetained<CGContext>,
+	width:          usize,
+	height:         usize,
+	bpp:            usize,
+	smooth:         bool,
+	antialias:      bool,
+	thick_strength: Option<u8>,
+}
+
+impl ScratchSurface {
+	fn new(width: usize, height: usize, mask: Mask) -> Option<Self> {
+		let bpp = mask.bpp();
+		let context = bitmap_context(width, height, mask)?;
+		let c = Some(&*context);
+		let stride_bytes = CGBitmapContextGetBytesPerRow(c);
+		if CGBitmapContextGetData(c).is_null()
+			|| stride_bytes < width.checked_mul(bpp)?
+			|| stride_bytes.checked_mul(height).is_none()
+		{
+			return None;
+		}
+		let smooth = matches!(mask, Mask::Smoothed(_) | Mask::Thickened(_));
+		let antialias = !matches!(mask, Mask::Aliased);
+		CGContext::set_allows_font_smoothing(c, smooth);
+		CGContext::set_should_smooth_fonts(c, smooth);
+		CGContext::set_allows_antialiasing(c, antialias);
+		CGContext::set_should_antialias(c, antialias);
+		CGContext::set_allows_font_subpixel_positioning(c, true);
+		CGContext::set_should_subpixel_position_fonts(c, true);
+		CGContext::set_allows_font_subpixel_quantization(c, false);
+		CGContext::set_should_subpixel_quantize_fonts(c, false);
+		CGContext::set_text_drawing_mode(c, CGTextDrawingMode::Fill);
+		let thick_strength = if let Mask::Thickened(strength) = mask {
+			// Smoothing dilates stems by the fill's brightness.
+			CGContext::set_gray_fill_color(c, f64::from(strength) / 255.0, 1.0);
+			Some(strength)
+		} else {
+			CGContext::set_rgb_fill_color(c, 0.0, 0.0, 0.0, 1.0);
+			None
+		};
+		Some(Self { context, width, height, bpp, smooth, antialias, thick_strength })
+	}
+
+	/// Clears only the glyph's `rect.width × rect.height` top-left region,
+	/// draws `glyph` into it, and crops the resulting ink.
+	fn draw(
+		&mut self,
+		font: &CTFont,
+		glyph: u16,
+		bin: u8,
+		rect: GlyphRect,
+		mask: Mask,
+	) -> GlyphBitmap {
+		let is_color = matches!(mask, Mask::Color);
+		let c = Some(&*self.context);
+		let row_bytes = rect.width * self.bpp;
+		let stride_bytes = CGBitmapContextGetBytesPerRow(c);
+		let data = CGBitmapContextGetData(c).cast::<u8>();
+		if data.is_null() || stride_bytes < row_bytes || rect.height > self.height {
+			return GlyphBitmap { color: is_color, ..GlyphBitmap::default() };
+		}
+		let clear = clear_byte(mask);
+		{
+			// SAFETY: `self.context` owns a `stride_bytes * self.height`-byte
+			// buffer and `rect.height <= self.height`; this short-lived mutable
+			// borrow ends before any CoreGraphics or CoreText FFI call.
+			let pixels = unsafe { slice::from_raw_parts_mut(data, stride_bytes * rect.height) };
+			for y in 0..rect.height {
+				let start = y * stride_bytes;
+				pixels[start..start + row_bytes].fill(clear);
+			}
+		}
+		let smooth = matches!(mask, Mask::Smoothed(_) | Mask::Thickened(_));
+		if self.smooth != smooth {
+			CGContext::set_allows_font_smoothing(c, smooth);
+			CGContext::set_should_smooth_fonts(c, smooth);
+			self.smooth = smooth;
+		}
+		let antialias = !matches!(mask, Mask::Aliased);
+		if self.antialias != antialias {
+			CGContext::set_allows_antialiasing(c, antialias);
+			CGContext::set_should_antialias(c, antialias);
+			self.antialias = antialias;
+		}
+		if let Mask::Thickened(strength) = mask
+			&& self.thick_strength != Some(strength)
+		{
+			CGContext::set_gray_fill_color(c, f64::from(strength) / 255.0, 1.0);
+			self.thick_strength = Some(strength);
+		}
+		CGContext::set_text_matrix(c, CGAffineTransform {
+			a:  1.0,
+			b:  0.0,
+			c:  0.0,
+			d:  1.0,
+			tx: 0.0,
+			ty: 0.0,
+		});
+		// CoreGraphics puts y=0 at the bottom of the bitmap, so memory rows
+		// `0..rect.height` map to CG y in `[self.height - rect.height,
+		// self.height]`.
+		let y_shift = (self.height - rect.height) as f64;
+		let origin = CGPoint::new(-rect.left + f64::from(bin) * 0.25, y_shift - rect.bottom);
+		if is_color {
+			CGContext::save_g_state(c);
+		}
+		// SAFETY: one glyph and one position, both live for the call; no Rust
+		// slice into the context's backing buffer is alive during the draw.
+		unsafe {
+			font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &self.context);
+		}
+		if is_color {
+			CGContext::restore_g_state(c);
+		}
+		let stride_bytes = CGBitmapContextGetBytesPerRow(c);
+		let data = CGBitmapContextGetData(c).cast::<u8>();
+		if data.is_null() || stride_bytes < row_bytes {
+			return GlyphBitmap { color: is_color, ..GlyphBitmap::default() };
+		}
+		// SAFETY: `draw_glyphs` has returned and no FFI call occurs while
+		// `pixels` is borrowed; `self.context` owns at least
+		// `stride_bytes * rect.height` bytes.
+		let pixels = unsafe { slice::from_raw_parts(data, stride_bytes * rect.height) };
+		crop(pixels, stride_bytes, rect, mask)
+	}
+}
+
+/// Per-thread scratch surfaces, one per CoreGraphics pixel format.
+struct ScratchCache {
+	bgrx:  Option<ScratchSurface>,
+	bgra:  Option<ScratchSurface>,
+	alpha: Option<ScratchSurface>,
+}
+
+impl ScratchCache {
+	const fn new() -> Self {
+		Self { bgrx: None, bgra: None, alpha: None }
+	}
+
+	fn surface(&mut self, width: usize, height: usize, mask: Mask) -> Option<&mut ScratchSurface> {
+		let slot = match mask {
+			Mask::Color => &mut self.bgra,
+			Mask::Thickened(_) => &mut self.alpha,
+			_ => &mut self.bgrx,
+		};
+		let needs_new = slot
+			.as_ref()
+			.is_none_or(|s| s.width < width || s.height < height);
+		if needs_new {
+			let old_w = slot.as_ref().map_or(SCRATCH_INIT, |s| s.width);
+			let old_h = slot.as_ref().map_or(SCRATCH_INIT, |s| s.height);
+			let w = width.max(old_w).next_power_of_two().min(SCRATCH_MAX);
+			let h = height.max(old_h).next_power_of_two().min(SCRATCH_MAX);
+			*slot = None;
+			*slot = Some(ScratchSurface::new(w, h, mask)?);
+		}
+		slot.as_mut()
+	}
+}
+
+thread_local! {
+	static SCRATCH: RefCell<ScratchCache> = const { RefCell::new(ScratchCache::new()) };
 }
 
 /// Draws one glyph into a CoreGraphics bitmap and crops it to its ink.
@@ -405,71 +579,39 @@ fn raster_glyph(font: &CTFont, glyph: u16, bin: u8, skew: f32, mask: Mask) -> Op
 	if right - left > MAX_EDGE || top - bottom > MAX_EDGE {
 		return None;
 	}
-	let (width, height) = ((right - left) as usize, (top - bottom) as usize);
-	let mut pixels = vec![0u8; width * height * mask.bpp()];
-	{
-		// SAFETY: `pixels` holds `width * height * mask.bpp()` bytes and
-		// outlives the context, which is dropped at the end of this block.
-		let context = unsafe { bitmap_context(&mut pixels, width, height, mask) }?;
-		let c = Some(&*context);
-		// The A8 masks but the thickened one read black ink off white; the
-		// thickened one's alpha starts clear.
-		if !matches!(mask, Mask::Color | Mask::Thickened(_)) {
-			CGContext::set_rgb_fill_color(c, 1.0, 1.0, 1.0, 1.0);
-			CGContext::fill_rect(
-				c,
-				CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64)),
-			);
-		}
-		let smooth = matches!(mask, Mask::Smoothed(_) | Mask::Thickened(_));
-		CGContext::set_allows_font_smoothing(c, smooth);
-		CGContext::set_should_smooth_fonts(c, smooth);
-		let antialias = !matches!(mask, Mask::Aliased);
-		CGContext::set_allows_antialiasing(c, antialias);
-		CGContext::set_should_antialias(c, antialias);
-		CGContext::set_allows_font_subpixel_positioning(c, true);
-		CGContext::set_should_subpixel_position_fonts(c, true);
-		CGContext::set_allows_font_subpixel_quantization(c, false);
-		CGContext::set_should_subpixel_quantize_fonts(c, false);
-		CGContext::set_text_drawing_mode(c, CGTextDrawingMode::Fill);
-		match mask {
-			// Smoothing dilates stems by the fill's brightness.
-			Mask::Thickened(strength) => {
-				CGContext::set_gray_fill_color(c, f64::from(strength) / 255.0, 1.0);
-			},
-			_ => CGContext::set_rgb_fill_color(c, 0.0, 0.0, 0.0, 1.0),
-		}
-		CGContext::set_text_matrix(c, CGAffineTransform {
-			a:  1.0,
-			b:  0.0,
-			c:  0.0,
-			d:  1.0,
-			tx: 0.0,
-			ty: 0.0,
-		});
-		let origin = CGPoint::new(-left + f64::from(bin) * 0.25, -bottom);
-		// SAFETY: one glyph and one position, both live for the call.
-		unsafe { font.draw_glyphs(NonNull::from(&glyph), NonNull::from(&origin), 1, &context) };
+	let rect = GlyphRect {
+		left,
+		bottom,
+		top,
+		width: (right - left) as usize,
+		height: (top - bottom) as usize,
+	};
+	if rect.width <= SCRATCH_MAX
+		&& rect.height <= SCRATCH_MAX
+		&& let Some(result) = SCRATCH.with(|cell| {
+			let mut cache = cell.try_borrow_mut().ok()?;
+			Some(
+				cache
+					.surface(rect.width, rect.height, mask)
+					.map(|s| s.draw(font, glyph, bin, rect, mask)),
+			)
+		}) {
+		return result;
 	}
-	Some(crop(&pixels, width, height, left as i32, top as i32, mask))
+	let mut surface = ScratchSurface::new(rect.width, rect.height, mask)?;
+	Some(surface.draw(font, glyph, bin, rect, mask))
 }
 
-/// Converts the pixels `mask` drew to A8 coverage or (color glyphs) RGBA
-/// and crops to the rows and columns with ink.
-fn crop(
-	pixels: &[u8],
-	width: usize,
-	height: usize,
-	left: i32,
-	top: i32,
-	mask: Mask,
-) -> GlyphBitmap {
+/// Converts the pixels `mask` drew in the top-left `rect.width × rect.height`
+/// of a bitmap with `stride_bytes` bytes per row to A8 coverage or (color
+/// glyphs) RGBA and crops to the rows and columns with ink.
+fn crop(pixels: &[u8], stride_bytes: usize, rect: GlyphRect, mask: Mask) -> GlyphBitmap {
 	let color = matches!(mask, Mask::Color);
 	let bpp = mask.bpp();
-	let value = |x: usize, y: usize| mask.coverage(&pixels[(y * width + x) * bpp..][..bpp]);
-	let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
-	for y in 0..height {
-		for x in 0..width {
+	let value = |x: usize, y: usize| mask.coverage(&pixels[y * stride_bytes + x * bpp..][..bpp]);
+	let (mut x0, mut y0, mut x1, mut y1) = (rect.width, rect.height, 0, 0);
+	for y in 0..rect.height {
+		for x in 0..rect.width {
 			if value(x, y) != 0 {
 				x0 = x0.min(x);
 				x1 = x1.max(x + 1);
@@ -486,7 +628,7 @@ fn crop(
 	for y in y0..y1 {
 		for x in x0..x1 {
 			if color {
-				let p = &pixels[(y * width + x) * 4..][..4];
+				let p = &pixels[y * stride_bytes + x * 4..][..4];
 				data.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
 			} else {
 				data.push(value(x, y));
@@ -496,8 +638,8 @@ fn crop(
 	GlyphBitmap {
 		width: w as u32,
 		height: h as u32,
-		left: left + x0 as i32,
-		top: top - y0 as i32,
+		left: rect.left as i32 + x0 as i32,
+		top: rect.top as i32 - y0 as i32,
 		data,
 		color,
 	}
