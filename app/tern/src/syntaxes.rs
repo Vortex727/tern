@@ -85,7 +85,12 @@ pub fn enabled(installed: &Installed, switches: &Switches) -> Vec<PathBuf> {
 pub fn install(settings: &Settings) {
 	let switches = crate::plugins::switches(settings);
 	let plugins = match crate::plugins::dir() {
-		Some(dir) if switches.enabled => enabled(&tern_plugins::manifest::load(&dir), &switches),
+		Some(dir) if switches.enabled => {
+			let installed = tern_plugins::manifest::load(&dir);
+			let grammars = enabled(&installed, &switches);
+			crate::plugins::stash_boot_installed(dir, installed);
+			grammars
+		},
 		_ => Vec::new(),
 	};
 	let folder = folder();

@@ -349,13 +349,9 @@ fn main() -> ExitCode {
 			}
 			#[cfg(unix)]
 			stencil_os::open_files::raise();
-			// The window's plugins and Carly start programs on the login
-			// shell's `PATH` (above): have it asked while the window opens, so
-			// the first of them need not wait for it on the UI thread.
-			#[cfg(any(target_os = "macos", target_os = "linux"))]
-			if command.as_deref().is_none_or(|cmd| !is_command_line(cmd)) {
-				stencil_login::env::warm();
-			}
+			// Window launches warm the login shell's `PATH` after `interactive`
+			// (`tern::view::window`) so shell startup does not compete with
+			// window creation or frame-1 paint.
 			tern::view::app::main()
 		},
 	};

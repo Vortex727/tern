@@ -1781,17 +1781,24 @@ fn invoke<R>(
 	}
 }
 
+/// Whether a window plugin load is the initial boot load or a later reload.
+#[derive(Clone, Copy)]
+enum LoadMode {
+	/// Initial load from `Tern::new`: reuses `app.session.settings` and any
+	/// manifest preloaded during startup (`crate::syntaxes::install`).
+	Boot,
+	/// Explicit or watcher-triggered reload: re-reads `settings.json` and
+	/// plugin manifests fresh from disk.
+	Reload,
+}
+
 /// Loads this machine's plugins into the window (`Tern::new`, after the
 /// sheets, before the keymap is first applied): their styles, window
 /// entries and the watch on their directory. Failures become toasts.
 pub fn load(app: &mut Tern) {
 	let wake = app.plugins.host.wake.clone();
 	let version = app.plugins.registry.version;
-	// Headless runs stay deterministic: their windows start without
-	// plugins, and load them only when asked (world command `plugins
-	// fixtures`).
-	let wanted = !app.session.ephemeral();
-	app.plugins = start(app, wanted, wake, version, &[], HashMap::new());
+	app.plugins = start(app, LoadMode::Boot, wake, version, &[], HashMap::new());
 	settle(app);
 }
 
@@ -1821,8 +1828,7 @@ pub fn reload(app: &mut Tern) {
 	let failed = std::mem::take(&mut old.registry.failed);
 	let children = std::mem::take(&mut old.host.children);
 	drop(old);
-	let wanted = !app.session.ephemeral() || super::overridden();
-	app.plugins = start(app, wanted, wake, version, &failed, children);
+	app.plugins = start(app, LoadMode::Reload, wake, version, &failed, children);
 	app.plugins.registry.started = started;
 	app.plugins
 		.after_reload(None, app.session.plugin.events.len());
@@ -1836,12 +1842,12 @@ pub fn reload(app: &mut Tern) {
 }
 
 /// A loaded runtime: every allowed package's styles, every window entry
-/// run, the directory watched (`wanted` false: none of them), the plugins'
-/// processes joining their `children`. Load failures are toasted unless
-/// they are exactly `prior`'s.
+/// run, the directory watched (skipped on ephemeral boot without fixtures),
+/// the plugins' processes joining their `children`. Load failures are toasted
+/// unless they are exactly `prior`'s.
 fn start(
 	app: &mut Tern,
-	wanted: bool,
+	mode: LoadMode,
 	wake: stencil_thread::Later,
 	version: u64,
 	prior: &[(String, String)],
@@ -1853,12 +1859,37 @@ fn start(
 		host: Host { wake, children, ..Host::default() },
 		..Window::default()
 	};
+	// Headless runs stay deterministic: their windows start without
+	// plugins, and load them only when asked (world command `plugins
+	// fixtures`).
+	let wanted = match mode {
+		LoadMode::Boot => !app.session.ephemeral(),
+		LoadMode::Reload => !app.session.ephemeral() || super::overridden(),
+	};
 	let Some(paths) = super::paths().filter(|_| wanted) else {
+		if matches!(mode, LoadMode::Boot) && !app.session.ephemeral() {
+			super::clear_boot_installed();
+		}
 		window.rebuild();
 		return window;
 	};
-	let switches = super::switches_for(&app.session);
-	let installed = manifest::load(&paths.plugins);
+	let (switches, installed) = match mode {
+		LoadMode::Boot => {
+			let switches = super::switches(&app.session.settings);
+			let installed = if app.session.ephemeral() {
+				manifest::load(&paths.plugins)
+			} else {
+				super::take_boot_installed(&paths.plugins)
+					.unwrap_or_else(|| manifest::load(&paths.plugins))
+			};
+			(switches, installed)
+		},
+		LoadMode::Reload => {
+			let switches = super::switches_for(&app.session);
+			let installed = manifest::load(&paths.plugins);
+			(switches, installed)
+		},
+	};
 	for problem in &installed.problems {
 		tracing::warn!(dir = problem.dir, error = problem.error, "not a usable plugin");
 	}

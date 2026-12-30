@@ -26,14 +26,10 @@ use super::{
 
 /// The phone's command block stylesheet (`styles/term-blocks.css`): the
 /// grid's own bar, lens and pills (`.sf-block*`), drawn in every terminal
-/// pane; the phone shell (`html.tn-phone`) gates it.
-const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/term-blocks.css");
-
-/// Registers the command block [stylesheet](SHEET) with the window, once: the
-/// grid draws it in every pane, so the policy is window-wide.
-pub(in crate::view) fn install(app: &mut Tern) {
-	stencil_kit::add_sheets(&mut app.ui, &[SHEET]);
-}
+/// pane; the phone shell (`html.tn-phone`) gates it. Installed in
+/// [`super::BOOT_SHEETS`].
+pub(in crate::view) const SHEET: stencil_ui::Sheet =
+	stencil_ui::sheet!("../../styles/term-blocks.css");
 
 /// How long [`open_commit_in_git`] waits between looks for the commit in
 /// the repository it opens (ms), while the graph loads.

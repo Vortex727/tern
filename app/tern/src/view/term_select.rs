@@ -31,13 +31,9 @@ use super::{
 
 /// The phone edit menu's stylesheet (`styles/term-select.css`): the glass
 /// pill over a terminal's touch selection (`.ts-menu`) on `html.tn-touch`.
-const SHEET: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/term-select.css");
-
-/// Registers the edit menu's [stylesheet](SHEET) with the window, once: the
-/// menu rebuilds under the phone shell, so the policy is window-wide.
-pub(in crate::view) fn install(app: &mut Tern) {
-	stencil_kit::add_sheets(&mut app.ui, &[SHEET]);
-}
+/// Installed in [`super::BOOT_SHEETS`].
+pub(in crate::view) const SHEET: stencil_ui::Sheet =
+	stencil_ui::sheet!("../../styles/term-select.css");
 
 /// The edit menu's state.
 #[derive(Debug, Default)]

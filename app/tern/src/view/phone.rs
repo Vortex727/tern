@@ -120,8 +120,9 @@ use crate::session::{Pane, hosts::HostState, place::Place};
 
 pub(super) const PHONE: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone.css");
 pub(super) const AGENT: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-agent.css");
-const LAYOUT: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-layout.css", effects);
-const TOUCH: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/touch.css");
+pub(in crate::view) const LAYOUT: stencil_ui::Sheet =
+	stencil_ui::sheet!("../../styles/phone-layout.css", effects);
+pub(in crate::view) const TOUCH: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/touch.css");
 
 pub(in crate::view) fn install(app: &mut Tern) {
 	let win = slot(&app.ui, "tn-ph-win");
@@ -476,9 +477,6 @@ fn clock_next(d: std::time::Duration) -> f64 {
 pub fn mount(app: &mut Tern) {
 	let ui = &mut app.ui;
 	let body = ui.body();
-	// Device metrics and the touch client policy span unrelated hosts:
-	// the stage, tablet tabs, kit overlays, the composer and keyboard.
-	stencil_kit::add_sheets(ui, &[LAYOUT]);
 	let win = ui!(retain ui, body => <div id="tn-ph-win"/>);
 	// The card's fill is drawn over the drawer: as the body's own paint it
 	// would follow the drawer's canvas there, and the body would composite
@@ -738,7 +736,6 @@ pub fn mount(app: &mut Tern) {
 	let watch = slot(&app.ui, "tn-ph-watch");
 	app.ui
 		.attach_component_sheets(watch, "tn-phone-watch", &[PHONE]);
-	stencil_kit::add_sheets(&mut app.ui, &[TOUCH]);
 	app.ui.on_action::<PhoneAction>(d_root, |doc, action| {
 		let action = *action;
 		crate::view::defer(doc, move |app| match action {

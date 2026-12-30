@@ -1307,6 +1307,22 @@ fn lowest_free(taken: &BTreeSet<String>) -> String {
 	}
 }
 
+/// Whether secondary/restored windows may open now: deferred on desktop
+/// until post-interactive startup initializes the process-wide account worker
+/// and service carrier (`app.launch.start_services`).
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+const fn may_open_windows(app: &Tern) -> bool {
+	#[cfg(desktop)]
+	{
+		!app.launch.start_services
+	}
+	#[cfg(not(desktop))]
+	{
+		let _ = app;
+		true
+	}
+}
+
 /// Opens what window `app` queued: the windows the daemon keeps sessions for
 /// that no window shows (the first window, once it attached at launch), then
 /// the one ⌘N asked for.
@@ -1329,7 +1345,9 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 				}
 			});
 		}
-		open_windows(app, host);
+		if may_open_windows(app) {
+			open_windows(app, host);
+		}
 		// Panes another window handed over open here, in front.
 		let id = slot_of(app);
 		let (handed, opened) = REGISTRY.with_borrow_mut(|r| {
@@ -1929,5 +1947,23 @@ mod tests {
 		assert_eq!(lowest_free(&r.keys), "3", "another window still shows 2");
 		r.closed(mirror);
 		assert_eq!(lowest_free(&r.keys), "2");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn secondary_windows_wait_until_deferred_services_start() {
+		let mut app = Tern::new(crate::session::Session::new(
+			crate::settings::Settings::default(),
+			std::env::temp_dir(),
+			true,
+		));
+		assert!(may_open_windows(&app));
+		app.launch.start_services = true;
+		assert!(
+			!may_open_windows(&app),
+			"restored/secondary windows must wait until account and carrier services launch"
+		);
+		app.launch.start_services = false;
+		assert!(may_open_windows(&app));
 	}
 }

@@ -83,15 +83,36 @@ const HELP_ITEM: &str = "help.docs";
 /// The Help menu's Open Tern manual item (the book built in).
 const MANUAL_ITEM: &str = "open_manual";
 
-/// The window's wake, held until the first frame is up.
+/// The window's wake, held until the first frame is up, plus non-frame-1
+/// startup housekeeping deferred until after `interactive`.
 pub struct Launch {
 	/// The wake the session gets after the first frame.
-	wake:             Wake,
+	wake: Wake,
 	/// Frames begun since the wake arrived, or two once it was handed over.
-	frames:           u8,
+	frames: u8,
+	/// Check and record release notes (`changelog::launched`) after
+	/// `interactive`.
+	#[cfg(native)]
+	pub(super) check_changelog: bool,
+	/// Start process-wide account, updater, crash/report and managed-tool
+	/// services after `interactive`.
+	#[cfg(desktop)]
+	pub(super) start_services: bool,
+	/// Start background profiler and macOS limits helper check after
+	/// `interactive`.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	start_background: bool,
+	/// Refresh desktop/CLI integration (`firstrun::integrate`) after
+	/// `interactive`.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	pub(super) integrate: bool,
+	/// Warm the login shell environment (`stencil_login::env::warm`) after
+	/// `interactive`.
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	pub(super) warm_login_env: bool,
 	/// The UI clock's 30-second health timer has been armed in this window.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	health_timer:     bool,
+	health_timer: bool,
 	/// Last `system_title_bar` value reflected in the Windows menu bar.
 	#[cfg(windows)]
 	system_title_bar: Option<bool>,
@@ -102,12 +123,110 @@ impl Default for Launch {
 		Self {
 			wake: Wake::Noop,
 			frames: 2,
+			#[cfg(native)]
+			check_changelog: false,
+			#[cfg(desktop)]
+			start_services: false,
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			start_background: false,
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			integrate: false,
+			#[cfg(any(target_os = "macos", target_os = "linux"))]
+			warm_login_env: false,
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			health_timer: false,
 			#[cfg(windows)]
 			system_title_bar: None,
 		}
 	}
+}
+
+impl Launch {
+	/// Whether any deferred startup hook is still waiting for `interactive`.
+	fn needs_interactive(&self) -> bool {
+		#[cfg(native)]
+		if self.check_changelog {
+			return true;
+		}
+		#[cfg(desktop)]
+		if self.start_services {
+			return true;
+		}
+		#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+		if self.start_background
+			|| self.integrate
+			|| (!self.health_timer && crate::launch_guard::pending())
+		{
+			return true;
+		}
+		#[cfg(any(target_os = "macos", target_os = "linux"))]
+		if self.warm_login_env {
+			return true;
+		}
+		#[cfg(not(native))]
+		let _ = self;
+		false
+	}
+}
+
+/// Starts deferred process-wide services (`app.launch.start_services`) with
+/// `start` and wakes the window so `Doc::sync` -> `windows::sync` opens any
+/// queued/restored sibling windows immediately once account and carrier state
+/// are initialized.
+#[cfg(desktop)]
+fn start_deferred_services_with(app: &mut Tern, start: impl FnOnce(&mut Tern)) {
+	if std::mem::take(&mut app.launch.start_services) {
+		start(app);
+		app.wakes.bus.wake_window();
+	}
+}
+
+/// Runs non-frame-1 startup housekeeping once the launch has reached
+/// `interactive`, so it does not compete with window creation or frame-1
+/// paint (and `--exit-after-first-frame` exits before it runs).
+fn run_post_interactive(app: &mut Tern) {
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	if !app.launch.health_timer && crate::launch_guard::pending() {
+		app.launch.health_timer = true;
+		app.ui
+			.after_for(app.stage.root(), crate::launch_guard::HEALTHY_MS, |_| {
+				crate::launch_guard::healthy();
+			});
+	}
+	#[cfg(native)]
+	if std::mem::take(&mut app.launch.check_changelog) {
+		let seen = crate::changelog::launched(crate::VERSION);
+		if app.session.settings.whats_new {
+			app.whats_new = seen.and_then(|seen| {
+				crate::changelog::since(crate::changelog::CHANGELOG, &seen, crate::VERSION)
+			});
+		}
+	}
+	#[cfg(desktop)]
+	start_deferred_services_with(app, |app| {
+		super::account::launch(app);
+		super::managed::launch(app);
+		super::windows::carry(app);
+	});
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	if std::mem::take(&mut app.launch.start_background) {
+		#[cfg(target_os = "macos")]
+		crate::limits::refresh_helper();
+		crate::background_profile::start(
+			app.session.settings.background_profiling,
+			&app.session.settings.profile_digest_url,
+		);
+	}
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	if std::mem::take(&mut app.launch.integrate) {
+		crate::firstrun::integrate(crate::firstrun::Integration::Refresh);
+	}
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	if std::mem::take(&mut app.launch.warm_login_env) {
+		stencil_login::env::warm();
+	}
+	#[cfg(not(native))]
+	let _ = app;
 }
 
 /// The window: a tab bar holding the traffic lights, over HUD
@@ -1531,6 +1650,9 @@ impl Doc for Tern {
 	// starts again for `tern restart`; headless sessions never attach.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	fn attached(&mut self, host: &mut Host) {
+		if self.pending_initial_render {
+			self.render();
+		}
 		if self.is_quick() {
 			// No controls at all: the app's chrome, which draws none here.
 			stencil_kit::chrome::controls::WindowControls::request(host, false);
@@ -1551,12 +1673,7 @@ impl Doc for Tern {
 			stencil_harness::control::add_source(crate::daemon::ctl::PANE.name, lines);
 		}
 		self.session.enable_relaunch();
-		#[cfg(target_os = "macos")]
-		crate::limits::refresh_helper();
-		crate::background_profile::start(
-			self.session.settings.background_profiling,
-			&self.session.settings.profile_digest_url,
-		);
+		self.launch.start_background = true;
 	}
 
 	fn waker(&mut self, wake: Wake) {
@@ -1573,7 +1690,9 @@ impl Doc for Tern {
 		// in `services::install`.
 		#[cfg(desktop)]
 		{
-			super::windows::carry(self);
+			if !self.launch.start_services {
+				super::windows::carry(self);
+			}
 			super::cloud::attach(self, bus.waker(Capability::Cloud));
 		}
 		super::carly::set_wake(self, bus.waker(Capability::Carly));
@@ -1587,14 +1706,8 @@ impl Doc for Tern {
 			bus.waker(Capability::Embed),
 			bus.waker(Capability::Session),
 		);
-		self.launch = Launch {
-			wake: bus.waker(Capability::Session),
-			frames: 0,
-			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			health_timer: false,
-			#[cfg(windows)]
-			system_title_bar: None,
-		};
+		self.launch.wake = bus.waker(Capability::Session);
+		self.launch.frames = 0;
 		bus.resync();
 	}
 
@@ -1605,7 +1718,8 @@ impl Doc for Tern {
 	/// look's with its tokens, in one pass behind its cross-fade
 	/// (`Tern::apply_theme`).
 	fn preferences(&mut self, system: Preferences) -> Preferences {
-		if (self.dark, self.system_motion) != (system.dark, system.reduce_motion) {
+		let changed = (self.dark, self.system_motion) != (system.dark, system.reduce_motion);
+		if changed || self.pending_initial_render {
 			self.dark = system.dark;
 			self.system_motion = system.reduce_motion;
 			self.render();
@@ -1744,7 +1858,9 @@ impl Doc for Tern {
 			super::git::window_focus(self, true);
 			#[cfg(target_os = "macos")]
 			{
-				crate::limits::refresh_helper();
+				if !self.launch.start_background {
+					crate::limits::refresh_helper();
+				}
 				super::permissions::window_focus(self);
 			}
 			self.render();
@@ -1793,22 +1909,17 @@ impl Doc for Tern {
 
 	fn tick(&mut self, now_ms: f64) -> bool {
 		let _span = tracing::trace_span!("view_tick").entered();
-		#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-		let waiting_for_interactive = if self.launch.health_timer || !crate::launch_guard::pending() {
+		if self.pending_initial_render {
+			self.render();
+		}
+		let waiting_for_interactive = if !self.launch.needs_interactive() {
 			false
 		} else if stencil_window::perf::interactive() {
-			self.launch.health_timer = true;
-			self
-				.ui
-				.after_for(self.stage.root(), crate::launch_guard::HEALTHY_MS, |_| {
-					crate::launch_guard::healthy();
-				});
+			run_post_interactive(self);
 			false
 		} else {
 			true
 		};
-		#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-		let waiting_for_interactive = false;
 		self.stage.reclaim_terms(&mut self.session);
 		self.drain_deferred();
 		// Frames without a host turn (headless sessions) publish here.
@@ -2966,5 +3077,105 @@ mod tests {
 			app.session.settings.system_title_bar = true;
 			assert!(menu_bar(&app).is_some(), "Windows system title bar attaches menu");
 		}
+	}
+
+	#[test]
+	fn boot_sheets_batches_all_startup_stylesheets_without_duplicates() {
+		let sheets = &*super::super::BOOT_SHEETS;
+		let names: Vec<&str> = sheets.iter().map(|sheet| sheet.name).collect();
+		let mut unique = stencil_hash::HashSet::default();
+		for &name in &names {
+			assert!(unique.insert(name), "duplicate sheet in BOOT_SHEETS: {name}");
+		}
+		let expected_tail: Vec<&str> = super::super::shell::SHEETS
+			.iter()
+			.map(|sheet| sheet.name)
+			.chain([
+				super::super::phone::LAYOUT.name,
+				super::super::phone::TOUCH.name,
+				super::super::search::SHEET.name,
+				super::super::term_select::SHEET.name,
+				super::super::term_blocks::SHEET.name,
+				super::super::files::LAYOUT.name,
+				super::super::find::OVERLAY_LAYOUT.name,
+			])
+			.collect();
+		let tail_start = names.len().saturating_sub(expected_tail.len());
+		assert_eq!(&names[tail_start..], expected_tail.as_slice());
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn window_boot_skips_pre_window_render_until_first_preferences() {
+		for dark in [false, true] {
+			let mut app =
+				Tern::new_for_window(Session::new(Settings::default(), std::env::temp_dir(), true));
+			assert!(app.pending_initial_render, "new_for_window must defer initial render");
+			assert!(app.tint.is_none(), "no pre-window render should tint before preferences");
+
+			let applied = Doc::preferences(&mut app, Preferences { dark, ..Preferences::default() });
+			let expected_theme = if dark { Theme::Dark } else { Theme::Light };
+			assert!(!app.pending_initial_render, "first preferences call must perform initial render");
+			assert!(app.tint.is_some());
+			assert_eq!(app.dark, dark);
+			assert_eq!(app.theme, expected_theme);
+			assert_eq!(applied.dark, dark);
+			assert_eq!(app.ui.preferences().dark, dark);
+		}
+	}
+
+	#[test]
+	fn launch_housekeeping_stays_idle_for_headless_and_survives_waker() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		assert!(!app.launch.needs_interactive());
+		#[cfg(native)]
+		{
+			app.launch.check_changelog = true;
+			assert!(app.launch.needs_interactive());
+		}
+		#[cfg(desktop)]
+		{
+			app.launch.start_services = true;
+			assert!(app.launch.needs_interactive());
+		}
+		Doc::waker(&mut app, Wake::Noop);
+		assert_eq!(app.launch.frames, 0);
+		#[cfg(native)]
+		assert!(app.launch.check_changelog, "waker must preserve deferred changelog check");
+		#[cfg(desktop)]
+		assert!(app.launch.start_services, "waker must preserve deferred service startup");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn deferred_service_startup_clears_flag_and_wakes_window_for_sync() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		};
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let wakes = Arc::new(AtomicUsize::new(0));
+		let count = Arc::clone(&wakes);
+		app.launch.start_services = true;
+		Doc::waker(
+			&mut app,
+			Wake::new(move || {
+				count.fetch_add(1, Ordering::SeqCst);
+			}),
+		);
+		let before = wakes.load(Ordering::SeqCst);
+		let mut started = 0usize;
+		start_deferred_services_with(&mut app, |_| started += 1);
+		assert!(!app.launch.start_services);
+		assert_eq!(started, 1);
+		assert_eq!(
+			wakes.load(Ordering::SeqCst) - before,
+			1,
+			"completing deferred service startup must wake the window for windows::sync"
+		);
+		// Second call is a no-op once cleared.
+		start_deferred_services_with(&mut app, |_| started += 1);
+		assert_eq!(started, 1);
+		assert_eq!(wakes.load(Ordering::SeqCst) - before, 1);
 	}
 }

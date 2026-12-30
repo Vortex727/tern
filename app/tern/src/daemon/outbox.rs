@@ -22,6 +22,11 @@ pub(super) const BACKLOG: usize = 16 << 20;
 const BULK_FRAME: usize = 8 << 20;
 /// Even a tiny frame occupies a channel entry and owns a buffer handle.
 const MIN_CHARGE: usize = 256;
+/// Byte cap for coalescing back-to-back queued frames before flushing once.
+const WRITE_BATCH_BYTES: usize = 64 << 10;
+/// Frame count cap for coalescing back-to-back queued frames before flushing
+/// once, keeping budget release and tail latency bounded under bursts.
+const WRITE_BATCH_FRAMES: usize = 64;
 
 #[derive(Debug, Default)]
 struct Usage {
@@ -264,18 +269,32 @@ impl SharedFrame {
 		self.head.chain(self.body).copy_to_bytes(len)
 	}
 
-	/// Write the parts in order, using a vectored write where supported.
-	pub(super) async fn write_to(
+	/// Write the parts in order without flushing, using a vectored write where
+	/// supported. Callers draining a batch of frames flush once after writing
+	/// all immediately available frames.
+	pub(super) async fn write_unflushed(
 		&self,
 		w: &mut (impl tokio::io::AsyncWrite + Unpin),
 	) -> std::io::Result<()> {
 		use tokio::io::AsyncWriteExt as _;
 
 		if self.body.is_empty() {
-			return super::wire::write_frame_async(w, &self.head).await;
+			return w.write_all(&self.head).await;
 		}
 		w.write_all_buf(&mut self.head.as_ref().chain(self.body.as_ref()))
-			.await?;
+			.await
+	}
+
+	/// Write the parts in order and flush, using a vectored write where
+	/// supported.
+	#[cfg(test)]
+	pub(super) async fn write_to(
+		&self,
+		w: &mut (impl tokio::io::AsyncWrite + Unpin),
+	) -> std::io::Result<()> {
+		use tokio::io::AsyncWriteExt as _;
+
+		self.write_unflushed(w).await?;
 		w.flush().await
 	}
 }
@@ -319,6 +338,42 @@ impl Drop for Charge {
 pub struct Inbox {
 	rx:   Receiver<Frame>,
 	lane: Weak<Lane>,
+}
+
+impl Inbox {
+	/// Drains queued frames into `w`, coalescing immediately available frames
+	/// before calling `flush()` once, and flushing promptly as soon as the
+	/// queue empties.
+	///
+	/// Every frame's budget reservation stays held until the flush delivering
+	/// it completes, so a stalled write still enforces the connection's budget.
+	pub(super) async fn drain_to(
+		&self,
+		w: &mut (impl tokio::io::AsyncWrite + Unpin),
+	) -> std::io::Result<()> {
+		use tokio::io::AsyncWriteExt as _;
+
+		let mut batch = Vec::new();
+		while let Ok(first) = self.rx.recv_async().await {
+			let mut queued_bytes = first.bytes.len();
+			batch.push(first);
+			while queued_bytes < WRITE_BATCH_BYTES && batch.len() < WRITE_BATCH_FRAMES {
+				match self.rx.try_recv() {
+					Ok(frame) => {
+						queued_bytes += frame.bytes.len();
+						batch.push(frame);
+					},
+					Err(_) => break,
+				}
+			}
+			for frame in &batch {
+				frame.bytes.write_unflushed(w).await?;
+			}
+			w.flush().await?;
+			batch.clear();
+		}
+		Ok(())
+	}
 }
 
 impl Deref for Inbox {
@@ -406,5 +461,57 @@ mod tests {
 		assert_eq!(replies.try_recv().unwrap().into_bytes().as_ref(), b"welcome");
 		assert_eq!(replies.try_recv().unwrap().into_bytes().as_ref(), b"synced");
 		assert_eq!(control.send(piece), Err(SendError::Full));
+	}
+
+	#[tokio::test]
+	async fn drain_to_coalesces_flushes_for_queued_frames() {
+		use std::{
+			pin::Pin,
+			task::{Context, Poll},
+		};
+
+		struct CountingWriter {
+			bytes:   Vec<u8>,
+			flushes: usize,
+		}
+
+		impl tokio::io::AsyncWrite for CountingWriter {
+			fn poll_write(
+				mut self: Pin<&mut Self>,
+				_cx: &mut Context<'_>,
+				buf: &[u8],
+			) -> Poll<std::io::Result<usize>> {
+				self.bytes.extend_from_slice(buf);
+				Poll::Ready(Ok(buf.len()))
+			}
+
+			fn poll_flush(
+				mut self: Pin<&mut Self>,
+				_cx: &mut Context<'_>,
+			) -> Poll<std::io::Result<()>> {
+				self.flushes += 1;
+				Poll::Ready(Ok(()))
+			}
+
+			fn poll_shutdown(
+				self: Pin<&mut Self>,
+				_cx: &mut Context<'_>,
+			) -> Poll<std::io::Result<()>> {
+				Poll::Ready(Ok(()))
+			}
+		}
+
+		let budget = Budget::new(4096);
+		let (tx, rx) = budget.channel();
+		tx.send(Bytes::from_static(b"one")).unwrap();
+		tx.send_frame(SharedFrame::split(Bytes::from_static(b"two"), Bytes::from_static(b"!")))
+			.unwrap();
+		tx.send(Bytes::from_static(b"three")).unwrap();
+		drop(tx);
+
+		let mut writer = CountingWriter { bytes: Vec::new(), flushes: 0 };
+		rx.drain_to(&mut writer).await.unwrap();
+		assert_eq!(writer.bytes, b"onetwo!three");
+		assert_eq!(writer.flushes, 1);
 	}
 }

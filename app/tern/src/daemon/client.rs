@@ -1448,9 +1448,14 @@ impl Client {
 		stencil_thread::Builder::new("tern-daemon-client", stencil_thread::Qos::User).spawn(
 			move || {
 				// Every pane's output crosses this thread on its way to the
-				// window.
+				// window. The stream is in blocking mode with no read timeout
+				// and owned exclusively by this loop, so buffering coalesces
+				// the length prefix and payload (and back-to-back frames) into
+				// single socket reads while reusing a frame slab.
+				let mut stream = io::BufReader::with_capacity(64 << 10, stream);
+				let mut slab = bytes::BytesMut::with_capacity(64 << 10);
 				loop {
-					match wire::read_frame(&mut stream).map(|p| Reply::decode(Bytes::from(p))) {
+					match wire::read_frame_bytes(&mut stream, &mut slab).map(Reply::decode) {
 						Ok(Ok(reply)) => reader.apply(reply),
 						Ok(Err(DecodeError::Unknown)) => {
 							tracing::debug!("reply of a newer protocol ignored");

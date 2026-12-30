@@ -27,12 +27,12 @@ pub(crate) mod pending;
 mod window;
 
 #[cfg(native)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(native)]
 use parking_lot::Mutex;
 #[cfg(native)]
-use tern_plugins::manifest::{Paths, Switches};
+use tern_plugins::manifest::{Installed, Paths, Switches};
 
 use crate::session::{Pane, Session, Tab, file::Where};
 #[cfg(native)]
@@ -56,10 +56,54 @@ struct Override {
 	data:    Option<PathBuf>,
 }
 
+/// Plugin manifest loaded once during startup (`crate::syntaxes::install`),
+/// handed off to the first window's `plugins::load` so boot does not walk and
+/// parse every plugin manifest twice.
+#[cfg(native)]
+static BOOT_INSTALLED: Mutex<Option<(PathBuf, Installed)>> = Mutex::new(None);
+
+/// Stashes the startup manifest for `dir` so the first window load reuses it.
+/// Thread-local test overrides (`use_dir_here`) never touch global boot state.
+#[cfg(native)]
+pub(crate) fn stash_boot_installed(dir: PathBuf, installed: Installed) {
+	#[cfg(test)]
+	if dir_here().is_some() {
+		return;
+	}
+	*BOOT_INSTALLED.lock() = Some((dir, installed));
+}
+
+/// Takes the stashed startup manifest if it was loaded from `dir`, clearing
+/// the one-shot cache either way. Thread-local test overrides (`use_dir_here`)
+/// bypass and never clear global boot state.
+#[cfg(native)]
+pub(crate) fn take_boot_installed(dir: &Path) -> Option<Installed> {
+	#[cfg(test)]
+	if dir_here().is_some() {
+		return None;
+	}
+	BOOT_INSTALLED
+		.lock()
+		.take()
+		.and_then(|(cached, installed)| (cached == dir).then_some(installed))
+}
+
+/// Drops any unused stashed startup manifest. Thread-local test overrides
+/// (`use_dir_here`) never clear global boot state.
+#[cfg(native)]
+pub(crate) fn clear_boot_installed() {
+	#[cfg(test)]
+	if dir_here().is_some() {
+		return;
+	}
+	*BOOT_INSTALLED.lock() = None;
+}
+
 /// Makes [`dir`] answer `dir` in this process from now on (world command
 /// `plugins fixtures`, tests); the runtimes see it at their next load.
 #[cfg(native)]
 pub fn use_dir(dir: PathBuf) {
+	*BOOT_INSTALLED.lock() = None;
 	*OVERRIDE.lock() = Some(Override { plugins: dir, data: None });
 }
 
@@ -70,6 +114,7 @@ pub fn use_dir(dir: PathBuf) {
 /// read or write the user's data. The runtimes see both at their next load.
 #[cfg(native)]
 pub fn use_paths(paths: Paths) {
+	*BOOT_INSTALLED.lock() = None;
 	*OVERRIDE.lock() = Some(Override { plugins: paths.plugins, data: Some(paths.data) });
 }
 

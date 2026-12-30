@@ -265,7 +265,7 @@ impl Find {
 }
 
 const TERM_FIND: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/term-find.css");
-const OVERLAY_LAYOUT: stencil_ui::Sheet =
+pub(in crate::view) const OVERLAY_LAYOUT: stencil_ui::Sheet =
 	stencil_ui::sheet!("../../styles/term-overlay-layout.css");
 
 impl Reaction for Find {
@@ -282,7 +282,6 @@ impl Reaction for Find {
 
 pub(in crate::view) fn install(app: &mut Tern) {
 	let root = app.find.bar().nodes().root;
-	stencil_kit::add_sheets(&mut app.ui, &[OVERLAY_LAYOUT]);
 	reactive::install::<Find>(&mut app.ui, root, ());
 	#[cfg(native)]
 	app.subscribe_tracked(root, &[Capability::Find], super::services::find_results);

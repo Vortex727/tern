@@ -7,7 +7,7 @@
 //! tab column, the tab strip and the widget bar each paint into a retained
 //! fragment, nested in the window's own (`<body>`).
 
-use stencil_ui::{NodeId, Retention, sheet, ui};
+use stencil_ui::{NodeId, Retention, Sheet, sheet, ui};
 
 use super::{
 	Regions, ShellMode, Tern,
@@ -15,21 +15,22 @@ use super::{
 };
 use crate::settings::{Layout, PaneHeaders};
 
+/// Window-spanning layout and chrome sheets installed in
+/// [`super::BOOT_SHEETS`]: from the layout classes on `<html>` to independently
+/// mounted panes, chrome and top layers.
+pub(in crate::view) const SHEETS: &[Sheet] = &[
+	sheet!("../../styles/overlays.css"),
+	sheet!("../../styles/layouts.css"),
+	super::tabbar::LAYOUT,
+	sheet!("../../styles/style.css"),
+	sheet!("../../styles/studio.css"),
+	sheet!("../../styles/dock.css", effects),
+];
+
 /// Mounts the skeleton into `<body>` in page order, then every view, after
 /// the keymap, whose keys they show.
 pub fn mount(app: &mut Tern) {
 	let ui = &mut app.ui;
-	// These policies span the window, from the layout classes on <html> to
-	// independently mounted panes, chrome and top layers. Load before their
-	// skins.
-	stencil_kit::add_sheets(ui, &[
-		sheet!("../../styles/overlays.css"),
-		sheet!("../../styles/layouts.css"),
-		super::tabbar::LAYOUT,
-		sheet!("../../styles/style.css"),
-		sheet!("../../styles/studio.css"),
-		sheet!("../../styles/dock.css", effects),
-	]);
 	let body = ui.body();
 	// The window paints into a retained fragment, as a browser's root layer
 	// does: the panes, the tab strip and the tab column are fragments drawn in

@@ -96,6 +96,17 @@ impl Typing {
 		self.carry = 0.0;
 	}
 
+	/// Graphemes to advance across `backlog` remaining graphemes over `steps`
+	/// pacing intervals, updating [`Self::carry`].
+	fn advance(&mut self, backlog: usize, steps: f64) -> usize {
+		let caught = backlog as f64 * (1.0 - (1.0 - CATCH_UP).powf(steps));
+		let owed = (MIN_STEP * steps).max(caught) + self.carry;
+		// Time differences round: a whole step owes its 3, not 2.999….
+		let whole = (owed + 1e-9).floor();
+		self.carry = (owed - whole).max(0.0);
+		(whole as usize).min(backlog)
+	}
+
 	/// Shows more of `source` when a step is due at `now` ([`Self::due`]),
 	/// the cut [`settle`]d (`math`: the math the source typesets). Returns
 	/// the validated number of bytes now showing.
@@ -114,19 +125,55 @@ impl Typing {
 		let steps = (now - self.at) / STEP_MS;
 		self.at = now;
 		let rest = &source[shown..];
-		let backlog = xutf::graphemes_str(rest).count();
-		let caught = backlog as f64 * (1.0 - (1.0 - CATCH_UP).powf(steps));
-		let owed = (MIN_STEP * steps).max(caught) + self.carry;
-		// Time differences round: a whole step owes its 3, not 2.999….
-		let whole = (owed + 1e-9).floor();
-		self.carry = (owed - whole).max(0.0);
-		let n = (whole as usize).min(backlog);
-		if n == 0 {
-			return shown;
-		}
-		let cut = xutf::grapheme_indices_str(rest)
-			.nth(n)
-			.map_or(source.len(), |(at, _)| shown + at);
+		// Every ASCII byte other than `\r` (which can join `\n`) is its own
+		// 1-byte grapheme cluster, avoiding UAX #29 segmentation altogether.
+		let cut = if rest.as_bytes().iter().all(|&b| b < 0x80 && b != b'\r') {
+			let n = self.advance(rest.len(), steps);
+			if n == 0 {
+				return shown;
+			}
+			shown + n
+		} else {
+			// Single pass over grapheme boundaries with power-of-two checkpoint
+			// downsampling on the stack: zero heap allocation, exact single
+			// pass up to `MARKS` graphemes and <1% tail refinement above that.
+			const MARKS: usize = 256;
+			let mut marks = [0usize; MARKS];
+			let mut count = 0usize;
+			let mut shift = 0u32;
+			for (at, _) in xutf::grapheme_indices_str(rest) {
+				if (count & ((1usize << shift) - 1)) == 0 {
+					let slot = count >> shift;
+					if slot == MARKS {
+						for i in 0..MARKS / 2 {
+							marks[i] = marks[i * 2];
+						}
+						shift += 1;
+						marks[MARKS / 2] = at;
+					} else {
+						marks[slot] = at;
+					}
+				}
+				count += 1;
+			}
+			let n = self.advance(count, steps);
+			if n == 0 {
+				return shown;
+			}
+			if n == count {
+				source.len()
+			} else {
+				let base = marks[n >> shift];
+				let rem = n & ((1usize << shift) - 1);
+				if rem == 0 {
+					shown + base
+				} else {
+					xutf::grapheme_indices_str(&rest[base..])
+						.nth(rem)
+						.map_or(source.len(), |(at, _)| shown + base + at)
+				}
+			}
+		};
 		let settled = settle(source, cut, math).max(shown);
 		if settled == source.len() {
 			self.finish(epoch, settled);
@@ -470,6 +517,18 @@ mod tests {
 		let cut = typing.step(epoch, &text, None, 0.0, Math::On);
 		// Three clusters: the family whole, é and 漢.
 		assert_eq!(&text[..cut], format!("{family}é漢"));
+	}
+
+	#[test]
+	fn large_non_ascii_backlog_cuts_at_exact_grapheme_boundary() {
+		// Exceeds the 256-slot stack checkpoint buffer to exercise downsampling.
+		let unit = "é漢👨\u{200d}👩\u{200d}👧";
+		let text = unit.repeat(200);
+		let epoch = EpochId::new(stencil_term::surface::InstanceUid::fresh(), 1);
+		let mut typing = Typing::new(epoch, 0, 0.0);
+		let cut = typing.step(epoch, &text, None, 0.0, Math::On);
+		// 600 graphemes * 1/8 = 75 graphemes = 25 repeats of `unit`.
+		assert_eq!(cut, unit.len() * 25);
 	}
 
 	#[test]

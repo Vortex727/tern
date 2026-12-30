@@ -289,6 +289,10 @@ pub struct Session {
 	/// environment takes its lock. Nothing changes it under a running
 	/// session (what sets `HOME` does so before one starts).
 	user_home:             PathBuf,
+	/// Reusable scratch buffers and last-polled pane snapshots for
+	/// [`Self::poll`], scoped per session so pane ids never alias across
+	/// multiple sessions on the same thread.
+	poll_scratch:          poll::PollScratch,
 }
 
 /// What pane `id`'s omp chat shows in its composer bar beside its directory
@@ -861,6 +865,7 @@ impl Session {
 				},
 			},
 			user_home: home_dir(),
+			poll_scratch: poll::PollScratch::default(),
 		};
 		session.new_tab();
 		session.share_first_tab_name(session.space);

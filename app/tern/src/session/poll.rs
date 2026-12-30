@@ -1,8 +1,84 @@
 //! The window's per-frame pass over its panes and hosts ([`Session::poll`]).
 
 use stencil_filetype::{clipboard::Text, mime};
+#[cfg(native)]
+use stencil_hash::HashMap;
+use stencil_hash::HashSet;
 
 use super::{exits::Exit, *};
+
+/// Reusable scratch buffers for [`Session::poll`] to avoid per-frame
+/// allocations and skip provably idle background-parsed panes without
+/// acquiring their screen leases.
+#[derive(Default)]
+pub(super) struct PollScratch {
+	/// Reusable visible pane ids buffer.
+	visible:     Vec<u64>,
+	/// Reusable O(1) membership set when many panes are visible.
+	visible_set: HashSet<u64>,
+	/// Last polled state per pane id for lock-free idle-pane skipping.
+	#[cfg(native)]
+	seen:        HashMap<u64, PollSeen>,
+	/// Count of idle skips in this session, for unit tests.
+	#[cfg(all(test, native))]
+	idle_skips:  usize,
+}
+
+/// Inputs last applied to a pane's terminal in [`Session::poll`].
+#[cfg(native)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PollSeen {
+	screen_id:        u64,
+	instance:         u64,
+	visible:          bool,
+	clipboard_policy: stencil_term::ClipboardPolicy,
+	hyperlinks:       bool,
+	tab_activity:     bool,
+	clock_fixed:      Option<u64>,
+	bg_installed:     bool,
+}
+
+/// Populates `out` (and `set` when `out.len() > 8`) with the window's visible
+/// pane ids without allocating in the common single-pane or zoomed cases.
+fn fill_visible(session: &Session, out: &mut Vec<u64>, set: &mut HashSet<u64>) {
+	out.clear();
+	set.clear();
+	if !session.window_shown {
+		return;
+	}
+	if let Some(tab) = session.tab() {
+		if tab.pips.is_empty()
+			&& tab.sheets.is_empty()
+			&& tab.glimpse.is_none()
+			&& session.summoned.is_empty()
+		{
+			if tab.zoomed {
+				out.push(tab.focused_leaf());
+			} else if let crate::layout::Node::Leaf(id) = tab.root {
+				out.push(id);
+			} else {
+				out.extend(tab.visible());
+			}
+		} else {
+			out.extend(tab.visible());
+			out.extend(session.summoned.first().copied());
+		}
+	} else {
+		out.extend(session.summoned.first().copied());
+	}
+	if out.len() > 8 {
+		set.extend(out.iter().copied());
+	}
+}
+
+/// Whether `id` is in the current visible pane set.
+fn is_visible(list: &[u64], set: &HashSet<u64>, id: u64) -> bool {
+	if set.is_empty() {
+		list.contains(&id)
+	} else {
+		set.contains(&id)
+	}
+}
 
 /// What [`Session::poll`] changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +121,9 @@ impl Session {
 			return false;
 		}
 		term.set_surface_clock_ms(clock, now);
-		if let Some(wake) = wake {
+		if let Some(wake) = wake
+			&& term.is_remote()
+		{
 			term.parse_in_background(wake.clone());
 			return term.try_acquire();
 		}
@@ -65,16 +143,20 @@ impl Session {
 		let heard = self.plugin.events.len();
 		// A window out of sight shows none of its panes: frames stop, so
 		// their screens acknowledge program frames as they apply them.
-		let visible: Vec<u64> = if self.window_shown {
-			self.visible()
-		} else {
-			Vec::new()
-		};
+		let mut scratch = std::mem::take(&mut self.poll_scratch);
+		fill_visible(self, &mut scratch.visible, &mut scratch.visible_set);
 		let focus = self.window_focused.then(|| self.focus_id()).flatten();
 		let clock = self.surface_clock();
 		let clock_ms = clock.now_ms();
+		#[cfg(native)]
+		let clock_fixed = match clock {
+			SurfaceClock::Fixed(ms) => Some(ms),
+			SurfaceClock::Realtime { .. } => None,
+		};
 		let mut changed = daemon_changed;
 		let mut screens = false;
+		let mut has_mirrors = false;
+		let mut touched_screens = daemon_changed || !self.plugin.pending_views.is_empty();
 		let mut exits = Vec::new();
 		// Agent turns that ended: pane, how.
 		let mut turn_ends = Vec::new();
@@ -96,26 +178,75 @@ impl Session {
 			ResolveStatusWait(u64),
 		}
 		let mut alerts = Vec::new();
-		let held = self.held_hosts();
+		let held = if self.hosts.iter().any(|h| h.link.held.is_some()) {
+			self.held_hosts()
+		} else {
+			Vec::new()
+		};
 		let clipboard_policy = self.settings.clipboard_policy();
 		let hyperlinks = self.settings.hyperlinks != Permission::Deny;
 		let tab_activity = self.settings.tab_activity;
 		#[cfg(native)]
 		let parsed = self.parse_wake();
 		for pane in &mut self.panes {
+			has_mirrors |= pane.tmux.is_some();
+			#[cfg(native)]
+			let handing_over = pane.handing_over();
 			let Some(term) = pane.term.as_mut() else {
+				#[cfg(native)]
+				scratch.seen.remove(&pane.id);
 				continue;
 			};
-			if held.contains(&hosts::host_of(pane.id)) {
+			if !held.is_empty() && held.contains(&hosts::host_of(pane.id)) {
+				continue;
+			}
+			let pane_visible = is_visible(&scratch.visible, &scratch.visible_set, pane.id);
+			#[cfg(native)]
+			let expected = PollSeen {
+				screen_id: term.screen_id(),
+				instance: pane.instance,
+				visible: pane_visible,
+				clipboard_policy,
+				hyperlinks,
+				tab_activity,
+				clock_fixed,
+				bg_installed: parsed.is_some() && term.is_remote(),
+			};
+			#[cfg(native)]
+			let prev_seen = scratch.seen.get(&pane.id).copied();
+			// Skip provably idle background-parsed remote panes without taking
+			// their screen lease: `backlogged()`, `history_pending()`,
+			// `sync_deadline()`, and `exit_signaled()` never acquire the screen
+			// lease or mutate `status`.
+			#[cfg(native)]
+			if !daemon_changed
+				&& expected.bg_installed
+				&& prev_seen == Some(expected)
+				&& !handing_over
+				&& term.sync_deadline().is_none()
+				&& !term.backlogged()
+				&& !term.history_pending()
+				&& !term.exit_signaled()
+			{
+				#[cfg(test)]
+				{
+					scratch.idle_skips += 1;
+				}
 				continue;
 			}
 			#[cfg(native)]
-			if !Self::prepare_pump(term, clock, clock_ms, parsed.as_ref()) {
-				continue;
+			{
+				let install_wake = parsed.as_ref().filter(|_| {
+					prev_seen.is_none_or(|s| s.screen_id != expected.screen_id || !s.bg_installed)
+				});
+				if !Self::prepare_pump(term, clock, clock_ms, install_wake) {
+					continue;
+				}
 			}
 			#[cfg(wasm)]
 			term.set_surface_clock_ms(clock, clock_ms);
-			term.set_visible(visible.contains(&pane.id));
+			touched_screens = true;
+			term.set_visible(pane_visible);
 			let screen = term.screen_mut();
 			screen.set_clipboard_policy(clipboard_policy);
 			screen.set_allow_hyperlinks(hyperlinks);
@@ -488,14 +619,27 @@ impl Session {
 				pane.title.clear();
 				pane.signals.progress = None;
 				alerts.push(AlertChange::ResolveStatusWait(pane.id));
+				#[cfg(native)]
+				scratch.seen.remove(&pane.id);
 				changed = true;
 			} else {
+				#[cfg(native)]
+				scratch.seen.insert(pane.id, expected);
 				changed |= pane.replay_wake_input();
 			}
 		}
 		#[cfg(native)]
+		if scratch.seen.len() > self.panes.len().saturating_mul(2).max(64) {
+			let live_panes = &self.panes;
+			scratch
+				.seen
+				.retain(|&id, _| live_panes.iter().any(|p| p.id == id && p.term.is_some()));
+		}
+		#[cfg(native)]
 		self.poll_command_refresh();
-		screens |= self.pump_mirrors(&visible, &held, clock);
+		if has_mirrors {
+			screens |= self.pump_mirrors(&scratch.visible, &held, clock);
+		}
 		for (pane, end) in turn_ends {
 			// Only an agent's turns: other programs report status too.
 			if self.pane(pane).is_some_and(Pane::is_agent) {
@@ -507,7 +651,9 @@ impl Session {
 		}
 		changed |= crate::plugins::ops::agents::poll(self);
 		self.hook_here(heard, &exits);
-		screens |= self.retry_lens_views(Instant::now());
+		if !self.plugin.pending_views.is_empty() {
+			screens |= self.retry_lens_views(Instant::now());
+		}
 		for (id, status, was_agent) in exits {
 			tracing::debug!(id, status, "pane program exited");
 			if was_agent {
@@ -631,7 +777,19 @@ impl Session {
 		{
 			changed |= self.agents.poll();
 		}
-		self.release_screens();
+		if touched_screens || has_mirrors {
+			for pane in &mut self.panes {
+				if !held.is_empty() && held.contains(&hosts::host_of(pane.id)) {
+					continue;
+				}
+				let mirrors = pane.tmux.iter_mut().flat_map(|t| &mut t.mirrors);
+				let terms = pane.term.iter_mut().chain(pane.ended.iter_mut());
+				for term in terms.chain(mirrors.filter_map(|m| m.term.as_mut())) {
+					term.release();
+				}
+			}
+		}
+		self.poll_scratch = scratch;
 		#[cfg(native)]
 		self.poll_backlog_later();
 		if changed {
@@ -644,5 +802,173 @@ impl Session {
 		} else {
 			Polled::Nothing
 		}
+	}
+}
+
+#[cfg(all(test, native))]
+mod tests {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicI32, Ordering},
+	};
+
+	use stencil_term::{Inbox, Link, Screen, Terminal};
+
+	use super::*;
+
+	struct MockLink {
+		exit: Arc<AtomicI32>,
+	}
+
+	impl Link for MockLink {
+		fn write(&mut self, _: &[u8]) {}
+
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			let code = self.exit.load(Ordering::Acquire);
+			(code != i32::MIN).then_some(code)
+		}
+
+		fn clear(&mut self) {}
+	}
+
+	#[test]
+	fn poll_skips_idle_remote_panes_and_catches_output_and_exit() {
+		let mut session =
+			Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		let bus = CapabilityBus::default();
+		let (wake, _driver) = flume::unbounded();
+		bus.set_wake(Wake::Channel(wake));
+		session.set_bus(bus);
+		let id = session.focus_id().expect("initial pane");
+		let inbox = Inbox::new();
+		let exit = Arc::new(AtomicI32::new(i32::MIN));
+		let term =
+			Terminal::remote(Screen::new(80, 24), MockLink { exit: Arc::clone(&exit) }, &inbox);
+		session.pane_mut(id).expect("pane").term = Some(term);
+
+		// First poll installs the background parser and records PollSeen.
+		assert_eq!(session.poll(), Polled::Nothing);
+		assert_eq!(session.poll_scratch.idle_skips, 0);
+
+		// Second poll with no output, timer, or setting change skips the idle
+		// pane.
+		assert_eq!(session.poll(), Polled::Nothing);
+		assert_eq!(session.poll_scratch.idle_skips, 1);
+
+		// Remote output pushed to the inbox wakes the pane via `backlogged()`.
+		inbox.push(b"\x1b]2;updated\x07");
+		let deadline = Instant::now() + Duration::from_secs(2);
+		let mut saw_title = false;
+		while Instant::now() < deadline {
+			let _ = session.poll();
+			if session.pane(id).is_some_and(|p| p.title == "updated") {
+				saw_title = true;
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(2));
+		}
+		assert!(saw_title, "remote title event must never be missed");
+
+		// Once the background worker finishes settling, subsequent idle polls
+		// skip the pane.
+		let before = session.poll_scratch.idle_skips;
+		let settle_deadline = Instant::now() + Duration::from_secs(2);
+		while Instant::now() < settle_deadline {
+			let _ = session.poll();
+			if session.poll_scratch.idle_skips > before {
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		assert!(session.poll_scratch.idle_skips > before);
+		assert_eq!(session.poll(), Polled::Nothing);
+
+		// Remote exit is detected immediately even while otherwise idle.
+		exit.store(7, Ordering::Release);
+		assert_eq!(session.poll(), Polled::State);
+		assert_eq!(session.pane(id).and_then(|p| p.exited), Some(7));
+	}
+
+	#[test]
+	fn poll_scratch_is_isolated_between_sessions() {
+		let make = || {
+			let mut session =
+				Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+			let bus = CapabilityBus::default();
+			let (wake, driver) = flume::unbounded();
+			bus.set_wake(Wake::Channel(wake));
+			session.set_bus(bus);
+			let id = session.focus_id().expect("initial pane");
+			let inbox = Inbox::new();
+			let exit = Arc::new(AtomicI32::new(i32::MIN));
+			let term = Terminal::remote(Screen::new(80, 24), MockLink { exit }, &inbox);
+			session.pane_mut(id).expect("pane").term = Some(term);
+			(session, id, driver)
+		};
+
+		let (mut a, id_a, _driver_a) = make();
+		let (mut b, id_b, _driver_b) = make();
+		assert_eq!(id_a, id_b, "both sessions start with the same pane id");
+
+		assert_eq!(a.poll(), Polled::Nothing);
+		assert_eq!(a.poll_scratch.idle_skips, 0);
+		assert_eq!(a.poll(), Polled::Nothing);
+		assert_eq!(a.poll_scratch.idle_skips, 1);
+
+		// Session B has its own PollScratch and must not skip its first poll
+		// even though Session A cached the same pane id on this thread.
+		assert_eq!(b.poll(), Polled::Nothing);
+		assert_eq!(b.poll_scratch.idle_skips, 0);
+		assert_eq!(b.poll(), Polled::Nothing);
+		assert_eq!(b.poll_scratch.idle_skips, 1);
+	}
+
+	#[test]
+	fn idle_skip_keeps_realtime_surface_clock_live() {
+		let mut session =
+			Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+		session.clock_origin = Some(Instant::now());
+		let bus = CapabilityBus::default();
+		let (wake, _driver) = flume::unbounded();
+		bus.set_wake(Wake::Channel(wake));
+		session.set_bus(bus);
+		let id = session.focus_id().expect("initial pane");
+		let inbox = Inbox::new();
+		let exit = Arc::new(AtomicI32::new(i32::MIN));
+		let term = Terminal::remote(Screen::new(80, 24), MockLink { exit }, &inbox);
+		session.pane_mut(id).expect("pane").term = Some(term);
+
+		assert_eq!(session.poll(), Polled::Nothing);
+		assert_eq!(session.poll_scratch.idle_skips, 0);
+		let t0 = session
+			.pane(id)
+			.and_then(|p| p.term.as_ref())
+			.expect("term")
+			.screen()
+			.surfaces()
+			.clock();
+		session
+			.pane_mut(id)
+			.and_then(|p| p.term.as_mut())
+			.expect("term")
+			.release();
+
+		std::thread::sleep(Duration::from_millis(25));
+		// Idle poll skips the pane without taking its lease, yet the live
+		// surface clock still advances.
+		assert_eq!(session.poll(), Polled::Nothing);
+		assert_eq!(session.poll_scratch.idle_skips, 1);
+		let t1 = session
+			.pane(id)
+			.and_then(|p| p.term.as_ref())
+			.expect("term")
+			.screen()
+			.surfaces()
+			.clock();
+		assert!(t1 >= t0 + 15, "idle-skipped realtime clock froze: t0={t0}, t1={t1}");
 	}
 }

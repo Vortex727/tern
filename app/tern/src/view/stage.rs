@@ -700,6 +700,84 @@ impl GridStyle {
 	}
 }
 
+/// Cached derived [`super::surface::PaneCx`] metadata for a [`PaneView`],
+/// refreshed only when the session or the pane's terminal screen advances.
+#[derive(Default)]
+struct PaneMeta {
+	/// `(session.version, screen_version, has_live_term)` of the cached
+	/// snapshot.
+	key:         Option<(u64, Option<u64>, bool)>,
+	dir:         std::path::PathBuf,
+	place:       crate::session::place::Place,
+	tags:        crate::session::ChatTags,
+	checkout:    bool,
+	run_code:    bool,
+	attach:      bool,
+	label:       String,
+	glyph_len:   usize,
+	title_start: usize,
+	state:       Option<tern_surface::CaptionState>,
+}
+
+impl PaneMeta {
+	/// Refreshes cached metadata if the session or pane screen version moved;
+	/// returns `false` only when the pane no longer exists in `session`.
+	fn refresh(&mut self, session: &Session, id: u64) -> bool {
+		let Some(pane) = session.pane(id) else {
+			return false;
+		};
+		let screen = pane
+			.term
+			.as_ref()
+			.or(pane.ended.as_ref())
+			.map(|t| t.screen().version());
+		let key = (session.version, screen, pane.term.is_some());
+		if self.key == Some(key) {
+			return true;
+		}
+		pane.dir.path.clone_into(&mut self.dir);
+		self.place = session.place(pane);
+		self.tags = session.chat_tags(id);
+		self.checkout = session.shows_checkout(id);
+		self.run_code = super::runs::here(session, id);
+		self.attach = super::surface::attaches(pane);
+		self.label = pane.label();
+		let caption = super::surface::caption(pane, &self.label);
+		self.glyph_len = caption.glyph.len();
+		self.title_start = self.label.len() - caption.title.len();
+		self.state = caption.state;
+		self.key = Some(key);
+		true
+	}
+
+	/// Borrows the cached metadata as a [`super::surface::PaneCx`], taking
+	/// ownership of `dir` temporarily (caller restores `meta.dir = me.dir`).
+	fn pane_cx(
+		&self,
+		id: u64,
+		focused: bool,
+		dir: std::path::PathBuf,
+	) -> super::surface::PaneCx<'_> {
+		super::surface::PaneCx {
+			id,
+			dir,
+			focused,
+			caption: tern_surface::Caption {
+				title: &self.label[self.title_start..],
+				glyph: &self.label[..self.glyph_len],
+				state: self.state,
+			},
+			place: Some(&self.place),
+			run_code: self.run_code,
+			attach: self.attach,
+			profile: &self.tags.profile,
+			pull: self.tags.pull.as_ref(),
+			git: self.tags.git.as_ref(),
+			checkout: self.checkout,
+		}
+	}
+}
+
 /// One mounted pane.
 struct PaneView {
 	/// Pane id.
@@ -717,6 +795,8 @@ struct PaneView {
 	body:      BodyView,
 	/// Views of its program's surfaces.
 	surfaces:  super::surface::Views,
+	/// Cached derived [`super::surface::PaneCx`] metadata across sync/tick/fit.
+	meta:      PaneMeta,
 	/// A developer crash cover when no live screen surface fills the pane.
 	crash:     Option<Crash>,
 	/// Bells already flashed.
@@ -913,6 +993,15 @@ pub struct Drag {
 	to:      Option<f32>,
 }
 
+/// Cached visible pane list and lookup set shared across [`fit`] and [`tick`].
+#[derive(Default)]
+struct DrawnCache {
+	/// `(session.version, lag_tab)` when `list` and `set` were populated.
+	key:  Option<(u64, Option<u64>)>,
+	list: Vec<u64>,
+	set:  HashSet<u64>,
+}
+
 /// The mounted stage.
 #[derive(Default)]
 pub struct Stage {
@@ -959,6 +1048,14 @@ pub struct Stage {
 	last_size:          gfx::Size,
 	/// How many panes each tab shown held at its last sync ([`balance`]).
 	counts:             HashMap<u64, usize>,
+	/// Cached drawn pane list/set reused across [`fit`] and [`tick`].
+	drawn_cache:        DrawnCache,
+	/// Reusable scratch set for alive pane membership in [`sync`].
+	scratch_alive:      HashSet<u64>,
+	/// Reusable scratch buffer for resize plans in [`fit`].
+	scratch_plans:      Vec<(u64, super::surface::Planned, bool)>,
+	/// Reusable scratch buffer for postponed scrollback rewraps in [`fit`].
+	scratch_postponed:  Vec<u64>,
 }
 
 impl Stage {
@@ -1788,6 +1885,7 @@ fn mount_pane(app: &mut Tern, id: u64) {
 		bcast,
 		body,
 		surfaces: super::surface::Views::default(),
+		meta: PaneMeta::default(),
 		crash: None,
 		bells: 0,
 		turns: app.session.pane(id).map_or_default(|p| p.signals.turns),
@@ -2303,6 +2401,25 @@ fn drawn(app: &Tern) -> Vec<u64> {
 	panes
 }
 
+/// Returns the cached visible pane list and lookup set for the current
+/// session version and lagging tab, reusing allocations across [`fit`] and
+/// [`tick`].
+fn take_drawn(app: &mut Tern) -> DrawnCache {
+	let key = (app.session.version, app.stage.lag.as_ref().map(|l| l.tab));
+	let mut cache = std::mem::take(&mut app.stage.drawn_cache);
+	if cache.key != Some(key) {
+		cache.list.clear();
+		if let Some(tab) = shown(app) {
+			cache.list.extend(tab.visible());
+		}
+		cache.list.extend(app.session.summoned().first());
+		cache.set.clear();
+		cache.set.extend(cache.list.iter().copied());
+		cache.key = Some(key);
+	}
+	cache
+}
+
 /// The pane with the keys on the stage: the front summoned pane, else the
 /// shown tab's focused one.
 fn keyed(app: &Tern) -> Option<u64> {
@@ -2749,7 +2866,9 @@ fn sync(app: &mut Tern, change: Change) {
 			app.stage.motion = Some(motion);
 		}
 	}
-	let alive_set: HashSet<u64> = alive.iter().copied().collect();
+	let mut alive_set = std::mem::take(&mut app.stage.scratch_alive);
+	alive_set.clear();
+	alive_set.extend(alive.iter().copied());
 	// A pane whose body another registration takes now retires its old view
 	// before the new one mounts in the same pane below, never both: a
 	// provisional file view once its host binds a more specific block, a
@@ -2787,6 +2906,7 @@ fn sync(app: &mut Tern, change: Change) {
 		}
 		keep
 	});
+	app.stage.scratch_alive = alive_set;
 	// A closed pane's surface views went without unmounting their slots.
 	super::surface_media::keep_panes(app, &alive);
 	for id in alive {
@@ -3038,18 +3158,13 @@ fn sync(app: &mut Tern, change: Change) {
 			edges(ui, view.root, Some(lands.unwrap_or(r)));
 		}
 		let git = session.git_of(view.id).cloned();
-		let place = session.pane(view.id).map_or_default(|p| session.place(p));
+		let _ = view.meta.refresh(session, view.id);
 		let grid = view.body.grid_handle().and_then(|handle| {
 			if !pacing || warming.is_some() || view.pace.sample(ui.now, tick, in_tick) {
 				if warming.is_none() {
 					view.pace.deferred = false;
 				}
-				Some((
-					handle,
-					super::runs::here(session, view.id),
-					session.chat_tags(view.id),
-					session.shows_checkout(view.id),
-				))
+				Some(handle)
 			} else {
 				view.pace.deferred = true;
 				view.pace.wake(ui);
@@ -3065,21 +3180,10 @@ fn sync(app: &mut Tern, change: Change) {
 		// Workplane under them wears none, its tab names it.
 		let headed = lying.is_some() || (!floating && worn.headed && !pane.is_workplane());
 		ui.toggle_class(view.root, "headed", standing || headed);
-		if let Some((handle, run_code, tags, checkout)) = grid {
-			let label = pane.label();
-			let me = super::surface::PaneCx {
-				id: view.id,
-				dir: pane.dir.path.clone(),
-				focused: worn.typed == Some(view.id),
-				caption: super::surface::caption(pane, &label),
-				place: Some(&place),
-				run_code,
-				attach: super::surface::attaches(pane),
-				profile: &tags.profile,
-				pull: tags.pull.as_ref(),
-				git: tags.git.as_ref(),
-				checkout,
-			};
+		let mut meta = std::mem::take(&mut view.meta);
+		if let Some(handle) = grid {
+			let dir = std::mem::take(&mut meta.dir);
+			let me = meta.pane_cx(view.id, worn.typed == Some(view.id), dir);
 			let cx = if warming.is_some() {
 				hidden.as_ref().unwrap_or(&shown)
 			} else {
@@ -3088,6 +3192,7 @@ fn sync(app: &mut Tern, change: Change) {
 			handle.with_grid(ui, |grid, doc| {
 				view.sync_grid(doc, grid, pane, &me, cx, grid_style);
 			});
+			meta.dir = me.dir;
 			if warming.is_none() {
 				view.pace.follow(ui, false);
 			}
@@ -3095,8 +3200,9 @@ fn sync(app: &mut Tern, change: Change) {
 		let float = session_pip.then_some(pip.expanded_is(me));
 		let zoomed = worn.zoomed && on && !session_pip;
 		let lone = worn.lone && lying.is_none();
-		sync_head(ui, view, pane, &place, git, zoomed, lone, studio, float);
-		sync_card(ui, view, pane, &place, one);
+		sync_head(ui, view, pane, &meta.place, git, zoomed, lone, studio, float);
+		sync_card(ui, view, pane, &meta.place, one);
+		view.meta = meta;
 		sync_wait(ui, view.inner, wait);
 		// A program drawing a live surface shows its own progress (omp's
 		// composer takes the live tint): the bar steps aside.
@@ -4888,18 +4994,20 @@ pub fn fit(app: &mut Tern) {
 		resized(app, size);
 	}
 	super::banners::place(app);
-	let visible = drawn(app);
+	let drawn_cache = take_drawn(app);
 	let typed = typed_in(app, keyed(app));
 	let shown = super::surface::Cx::of(app, true);
 	let mut asks = Vec::new();
 	let mut resized = false;
 	let Tern { ui, session, stage, .. } = app;
-	let visible_set: HashSet<u64> = visible.iter().copied().collect();
+	let visible_set = &drawn_cache.set;
 	let motion = stage.motion.as_ref();
 	let traveling = |id| motion.is_some_and(|m| m.travels.contains_key(&id));
-	let mut plans = Vec::new();
+	let mut plans = std::mem::take(&mut stage.scratch_plans);
+	plans.clear();
 	// Panes whose scrollback rewrap waits for the rearrangement to land.
-	let mut postponed = Vec::new();
+	let mut postponed = std::mem::take(&mut stage.scratch_postponed);
+	postponed.clear();
 	for view in &mut stage.panes {
 		let Some(handle) = view
 			.body
@@ -4938,7 +5046,8 @@ pub fn fit(app: &mut Tern) {
 		} else {
 			Sizing::Live
 		};
-		let run_code = super::runs::here(session, view.id);
+		let _ = view.meta.refresh(session, view.id);
+		let run_code = view.meta.run_code;
 		if let Some(mut planned) = view.surfaces.plan_visible(
 			ui,
 			handle,
@@ -4976,41 +5085,24 @@ pub fn fit(app: &mut Tern) {
 		if !view.pace.take_fit() {
 			continue;
 		}
-		let prep = plans
+		let planned = plans
 			.iter()
 			.find(|(id, ..)| *id == view.id)
-			.map(|&(_, planned, run_code)| {
-				(
-					planned,
-					session.pane(view.id).map(|p| session.place(p)),
-					run_code,
-					session.chat_tags(view.id),
-					session.shows_checkout(view.id),
-				)
-			});
+			.map(|&(_, planned, _)| planned);
+		if planned.is_some() {
+			let _ = view.meta.refresh(session, view.id);
+		}
 		let Some(pane) = session.pane_mut(view.id) else {
 			continue;
 		};
 		let focused = typed == Some(view.id);
 		let gen_before = ui.generation();
 		let mut laid_out = true;
+		let mut meta = std::mem::take(&mut view.meta);
 		handle.with_grid(ui, |grid, doc| {
-			if let Some((planned, place, run_code, tags, checkout)) = prep {
-				let label = pane.label();
-				let caption = super::surface::caption(pane, &label);
-				let me = super::surface::PaneCx {
-					id: view.id,
-					dir: pane.dir.path.clone(),
-					focused,
-					caption,
-					place: place.as_ref(),
-					run_code,
-					attach: super::surface::attaches(pane),
-					profile: &tags.profile,
-					pull: tags.pull.as_ref(),
-					git: tags.git.as_ref(),
-					checkout,
-				};
+			if let Some(planned) = planned {
+				let dir = std::mem::take(&mut meta.dir);
+				let me = meta.pane_cx(view.id, focused, dir);
 				if let Some(term) = pane.term.as_mut().or(pane.ended.as_mut()) {
 					resized |= super::surface::finish(
 						doc,
@@ -5023,10 +5115,12 @@ pub fn fit(app: &mut Tern) {
 						&mut asks,
 					);
 				}
+				meta.dir = me.dir;
 			}
 			super::tmux::fit(doc, &mut view.tmux, view.inner, grid, pane, focused, &shown, &mut asks);
 			laid_out = grid.laid_out(doc);
 		});
+		view.meta = meta;
 		let wrote = ui.generation() != gen_before;
 		// Even a capped pane must take the final grid size on landing.
 		let settled = laid_out
@@ -5037,6 +5131,8 @@ pub fn fit(app: &mut Tern) {
 		view.pace.after_fit(ui, view.root, settled);
 		view.pace.follow(ui, false);
 	}
+	stage.scratch_plans = plans;
+	stage.scratch_postponed = postponed;
 	super::surface::answer(app, asks);
 	if app.stage.warming.is_some() {
 		fit_warm(app, &shown.hidden(super::surface::Hidden::Warm));
@@ -5046,7 +5142,8 @@ pub fn fit(app: &mut Tern) {
 	}
 	super::quicklook::fit(app);
 	super::draft::fit(app);
-	app.stage.mounted.clone().fit(app, &visible);
+	app.stage.mounted.clone().fit(app, &drawn_cache.list);
+	app.stage.drawn_cache = drawn_cache;
 	// The composer as the frame laid it out, for the host's text system.
 	super::composer::publish(app);
 	// Then the typing held while an agent started goes into it.
@@ -5143,8 +5240,7 @@ pub fn tick(app: &mut Tern) -> bool {
 	}
 	let_go(app);
 	let mut frames = warm(app);
-	let visible = drawn(app);
-	let visible_set: HashSet<u64> = visible.iter().copied().collect();
+	let drawn_cache = take_drawn(app);
 	let focus = keyed(app);
 	let typed = typed_in(app, focus);
 	let window = app.session.window_focused;
@@ -5153,6 +5249,7 @@ pub fn tick(app: &mut Tern) -> bool {
 	let touch = pacing && super::phone::on(app);
 	let mut grid_style = None;
 	let Tern { ui, session, stage, .. } = app;
+	let visible_set = &drawn_cache.set;
 	let tick = stage.ticks;
 	for view in &mut stage.panes {
 		if pacing {
@@ -5232,29 +5329,13 @@ pub fn tick(app: &mut Tern) -> bool {
 			if !surface_active {
 				return;
 			}
-			let Some(pane) = session.pane(view.id) else {
+			if !view.meta.refresh(session, view.id) {
 				return;
-			};
-			let place = session.place(pane);
-			let run_code = super::runs::here(session, view.id);
-			let tags = session.chat_tags(view.id);
-			let checkout = session.shows_checkout(view.id);
+			}
+			let mut meta = std::mem::take(&mut view.meta);
 			if let Some(pane) = session.pane_mut(view.id) {
-				let label = pane.label();
-				let caption = super::surface::caption(pane, &label);
-				let me = super::surface::PaneCx {
-					id: view.id,
-					dir: pane.dir.path.clone(),
-					focused: typed == Some(view.id),
-					caption,
-					place: Some(&place),
-					run_code,
-					attach: super::surface::attaches(pane),
-					profile: &tags.profile,
-					pull: tags.pull.as_ref(),
-					git: tags.git.as_ref(),
-					checkout,
-				};
+				let dir = std::mem::take(&mut meta.dir);
+				let me = meta.pane_cx(view.id, typed == Some(view.id), dir);
 				if let Some(style) = style {
 					view.sync_grid(doc, grid, pane, &me, &shown, style);
 				}
@@ -5262,13 +5343,16 @@ pub fn tick(app: &mut Tern) -> bool {
 					more |= super::surface::tick(doc, grid, &mut view.surfaces, term, &me, &shown);
 					view.bind_grid(doc, grid, Some(term));
 				}
+				meta.dir = me.dir;
 			}
+			view.meta = meta;
 		});
 		frames |= view.pace.follow(ui, more);
 	}
 	app.stage.in_tick = false;
 	frames |= super::surface_media::tick(app);
-	frames |= super::file::tick(app, &visible, window);
+	frames |= super::file::tick(app, &drawn_cache.list, window);
+	app.stage.drawn_cache = drawn_cache;
 	frames |= super::sqlite::tick(app, window);
 	frames |= super::notebook::tick(app, window);
 	frames |= super::explorer::tick_all(app, window);

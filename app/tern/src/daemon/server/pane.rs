@@ -358,6 +358,8 @@ impl Daemon {
 			self.retired.insert(pane, (p.instance, p.seq));
 		}
 		self.sleep_states.remove(&pane);
+		self.replay_cursors.remove(&pane);
+		self.pending_panes.retain(|&id| id != pane);
 		// A start in its place (a restart, a pane waiting for its folder
 		// starting its program) or a close ends its wait.
 		self.saves.awaiting.remove(&pane);

@@ -1836,6 +1836,34 @@ pub const WEB_VIEWS: stencil_window::WebViewPolicy = stencil_window::WebViewPoli
 	inspectable:      true,
 };
 
+/// Cleans up startup state (`BOOT_INSTALLED` and any background `secrets-init`
+/// thread) if [`boot`] exits early before constructing [`Tern`].
+struct BootCleanup {
+	secrets_init:     Option<std::thread::JoinHandle<()>>,
+	clear_boot_cache: bool,
+}
+
+impl BootCleanup {
+	fn join_secrets(&mut self, mode: Mode) {
+		if let Some(handle) = self.secrets_init.take()
+			&& handle.join().is_err()
+		{
+			stencil_secrets::boot(mode);
+		}
+	}
+}
+
+impl Drop for BootCleanup {
+	fn drop(&mut self) {
+		if self.clear_boot_cache {
+			crate::plugins::clear_boot_installed();
+		}
+		if let Some(handle) = self.secrets_init.take() {
+			let _ = handle.join();
+		}
+	}
+}
+
 /// Opens Tern with one tab in `--dir DIR` or the first positional.
 ///
 /// The directory defaults to the current one. Headless: default settings
@@ -1848,8 +1876,26 @@ pub const WEB_VIEWS: stencil_window::WebViewPolicy = stencil_window::WebViewPoli
 /// `--dir` lacks its value, the directory does not resolve, or the file to
 /// open does not open.
 pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
-	stencil_secrets::boot(mode);
 	let headless = mode == Mode::Headless;
+	// On macOS window boot, `stencil_secrets::boot` queries code-signing
+	// information to pick between the keychain and dev-secrets. Run it beside
+	// the rest of boot and join before constructing `Tern` (whose plugins and
+	// account setup may read secrets). Headless mode sets a thread-local
+	// in-memory store and non-macOS platforms have a constant identity, so both
+	// run inline on this thread.
+	let secrets_init = if headless || !cfg!(target_os = "macos") {
+		stencil_secrets::boot(mode);
+		None
+	} else if let Ok(handle) =
+		stencil_thread::Builder::new("secrets-init", stencil_thread::Qos::Interactive)
+			.spawn(move || stencil_secrets::boot(mode))
+	{
+		Some(handle)
+	} else {
+		stencil_secrets::boot(mode);
+		None
+	};
+	let mut cleanup = BootCleanup { secrets_init, clear_boot_cache: false };
 	// Listing the installed font families is a round trip to the font
 	// server: beside the boot, before the first text layout needs it.
 	#[cfg(target_os = "macos")]
@@ -1881,6 +1927,7 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	#[cfg(native)]
 	if !headless {
 		crate::syntaxes::install(&settings);
+		cleanup.clear_boot_cache = true;
 	}
 	// Grammar regexes compile off the UI thread while the window comes up,
 	// not on the first code block shown (omp's /copy picker).
@@ -1949,18 +1996,17 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	if !headless && !recovery {
 		session.attach_daemon();
 	}
-	// A macOS Tern bundle links itself onto the shell's PATH; a packaged
-	// Linux Tern runs wherever its tarball was extracted; a packaged
-	// Windows Tern's updates skip the installer's registration.
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	if integrate {
-		crate::firstrun::integrate(crate::firstrun::Integration::Refresh);
-	}
 	#[cfg(not(hosts))]
 	if !headless {
 		session.remote_only();
 	}
-	let mut app = Tern::new(session);
+	cleanup.join_secrets(mode);
+	let mut app = if headless {
+		Tern::new(session)
+	} else {
+		Tern::new_for_window(session)
+	};
+	cleanup.clear_boot_cache = false;
 	// The view built: the kit, its fonts and the plugins loaded.
 	stencil_window::perf::launch_mark("ui");
 	// Offscreen frames have no desktop behind them to show through (nor do
@@ -1984,22 +2030,29 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	// turned that off (`Settings::whats_new`); the version is recorded
 	// either way, so turning it on again opens only later notes.
 	// Development builds carry the crate's version, not a release's: they
-	// never record.
+	// never record. Deferred until after `interactive` so startup disk I/O
+	// never competes with frame 1.
 	if !headless && crate::commit().is_some() {
-		let seen = crate::changelog::launched(crate::VERSION);
-		if app.session.settings.whats_new {
-			app.whats_new = seen.and_then(|seen| {
-				crate::changelog::since(crate::changelog::CHANGELOG, &seen, crate::VERSION)
-			});
-		}
+		app.launch.check_changelog = true;
 	}
-	// A desktop window may sign in to a Stencil account (shots, goldens and
-	// `serve` never do).
-	#[cfg(hosts)]
+	// Desktop housekeeping (account sign-in, updater, crash/report senders,
+	// managed tool managers, desktop integration and login-shell PATH warmup)
+	// starts once the launch reaches `interactive` so it does not compete
+	// with window creation or frame-1 paint.
+	#[cfg(desktop)]
 	if !headless {
-		super::account::launch(&mut app);
-		// A desktop window manages omp once the user asks.
-		super::managed::launch(&mut app);
+		app.launch.start_services = true;
+	}
+	// A macOS Tern bundle links itself onto the shell's PATH; a packaged
+	// Linux Tern runs wherever its tarball was extracted; a packaged
+	// Windows Tern's updates skip the installer's registration.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	if integrate {
+		app.launch.integrate = true;
+	}
+	#[cfg(any(target_os = "macos", target_os = "linux"))]
+	if !headless {
+		app.launch.warm_login_env = true;
 	}
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	if recovery {

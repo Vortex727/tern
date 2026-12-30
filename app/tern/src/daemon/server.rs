@@ -200,11 +200,21 @@ const CLAIM_CHECK: Duration = Duration::from_secs(1);
 /// panes with a tmux client in front ask its server where its pane works
 /// ([`Daemon::follow_dirs`]).
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
-/// How often, while a window is attached, the panes are checked for a
-/// program waiting for a password ([`Daemon::check_passwords`]): nothing
-/// signals a terminal turning its echo off.
+/// How often, while a focused/active window's shown pane recently had input
+/// or PTY output, it is checked for a program waiting for a password
+/// ([`Daemon::check_passwords`]): nothing signals a terminal turning its echo
+/// off asynchronously without writing.
 #[cfg(unix)]
 const PASSWORD_EVERY: Duration = Duration::from_millis(200);
+/// How long after a focused/shown pane's last input or PTY output the daemon
+/// keeps polling `tcgetattr` at [`PASSWORD_EVERY`] before going quiet (~0 Hz
+/// idle wakeups).
+#[cfg(unix)]
+const PASSWORD_SETTLE: Duration = Duration::from_secs(2);
+/// Minimum interval between periodic daemon maintenance passes while draining
+/// continuous PTY output bursts, decoupling housekeeping from the hot
+/// [`OUTPUT_TICK_BYTES`] output path.
+const MAINTENANCE_EVERY: Duration = Duration::from_millis(50);
 /// The id block each window gets (see [`Reply::Welcome`]).
 const ID_BLOCK: u64 = 1 << 32;
 /// The snapshot size past which an older network window gets the screen
@@ -219,6 +229,14 @@ const CHEAP_REPLAY: usize = 64 << 10;
 
 /// Largest request decoded inline without monopolizing the shared IO driver.
 const INLINE_DECODE: usize = 64 << 10;
+/// Maximum bytes of PTY output parsed across panes in one event-loop tick
+/// before yielding back to control requests, signals, and maintenance.
+const OUTPUT_TICK_BYTES: usize = 256 << 10;
+/// Maximum pane output pumps in one event-loop tick before yielding.
+const OUTPUT_TICK_CHUNKS: usize = 8;
+/// Maximum non-pane notes applied in one drain pass before returning to the
+/// main loop.
+const CONTROL_TICK_LIMIT: usize = 256;
 /// What the other threads tell the loop.
 enum Note {
 	/// The machine keeper asks whether current omp panes wrote recently.
@@ -466,75 +484,83 @@ struct Daemon {
 	/// The machine whose programs its panes run, when this is the demo
 	/// computer's daemon.
 	#[cfg(unix)]
-	demo:         Option<Arc<tern_demo::Machine>>,
+	demo:           Option<Arc<tern_demo::Machine>>,
 	/// The sessions of the demo computer's blocks.
 	#[cfg(unix)]
-	demo_blocks:  demo::Blocks,
+	demo_blocks:    demo::Blocks,
 	/// Panes by id.
-	panes:        BTreeMap<u64, Pane>,
+	panes:          BTreeMap<u64, Pane>,
 	/// Panes windows closed while their programs ran, oldest first, for a
 	/// [`Spawn::reopens`] to start again ([`Daemon::keep_closed`]).
-	closed:       VecDeque<PaneState>,
+	closed:         VecDeque<PaneState>,
 	/// Where the panes dropped in this run stood, by id: their last
 	/// [`Pane::instance`] and [`Pane::seq`], which a program started again
 	/// under that id goes on from ([`Daemon::numbered`]).
-	retired:      HashMap<u64, (u64, u64)>,
+	retired:        HashMap<u64, (u64, u64)>,
 	/// Last advertised hibernation capabilities and pin states.
-	sleep_states: HashMap<u64, (bool, bool)>,
+	sleep_states:   HashMap<u64, (bool, bool)>,
+	/// Highest [`Pane::seq`] delivered to any [`wire::PULL_LEVEL`] window per
+	/// pane, so panes with no live `imageless` viewer and no replayable cursor
+	/// skip copying and framing the `imageless` stream.
+	replay_cursors: HashMap<u64, u64>,
+	/// Panes with pending output wakeups deferred by the per-tick output
+	/// budget, drained round-robin so a flooding pane cannot starve sibling
+	/// panes, keystrokes, or RPCs.
+	pending_panes:  VecDeque<u64>,
 	/// Connections by id.
-	clients:      HashMap<u64, Client>,
+	clients:        HashMap<u64, Client>,
 	/// Waits not answered yet, oldest first.
-	waits:        Vec<Waiter>,
+	waits:          Vec<Waiter>,
 	/// Window keys, their structures and whose sizes apply.
-	windows:      Windows,
+	windows:        Windows,
 	/// What every pane's screen gets until a window says otherwise.
-	defaults:     ScreenDefaults,
+	defaults:       ScreenDefaults,
 	/// The socket the daemon listens on (panes learn it to ask back).
-	socket:       PathBuf,
+	socket:         PathBuf,
 	/// The daemon's own user at this machine (local windows' identity).
-	local:        Identity,
+	local:          Identity,
 	/// The surface clock's origin (TSP chunk timeouts, `elapsed` ages).
-	started:      Instant,
+	started:        Instant,
 	/// The state file and when the state last went into it.
-	saves:        Saves,
+	saves:          Saves,
 	/// When the daemon idles out, stops, restarts or becomes another build.
-	life:         Lifecycle,
+	life:           Lifecycle,
 	/// The helper process that shows it in the menu bar or system tray.
-	tray:         tray::Tray,
+	tray:           tray::Tray,
 	/// The note channel, for Files tree engines' wakes (and on Windows
 	/// panes' reader and exit threads).
-	notes:        Arc<Notes>,
+	notes:          Arc<Notes>,
 	/// The file and canvas hubs, relays, the put writer and the plugins.
-	hubs:         Hubs,
+	hubs:           Hubs,
 	/// The prompt engine and the panes it computes bars for.
-	prompts:      crate::session::prompt::Prompts,
+	prompts:        crate::session::prompt::Prompts,
 	/// The user's omp gateway and the hosted Carlys.
 	#[cfg(hosts)]
-	agents:       Agents,
+	agents:         Agents,
 	/// The kernels notebook sessions run, live, starting and parked.
 	#[cfg(hosts)]
-	kernels:      notebooks::Kernels,
+	kernels:        notebooks::Kernels,
 	/// The engines SQLite sessions run, live and parked.
-	sqlites:      sqlite::Feeds,
+	sqlites:        sqlite::Feeds,
 	/// The profiles this daemon records for windows, which outlive them.
-	recordings:   recordings::Recordings,
+	recordings:     recordings::Recordings,
 	/// The panes recorded as clips ([`Request::Record`]).
-	casts:        cast::Casts,
+	casts:          cast::Casts,
 	/// The tmux sessions panes' tmux clients show, and their mirrors.
-	watch:        watch::Watch,
+	watch:          watch::Watch,
 	/// This run's random name ([`Reply::Panes`]): output counts go on only
 	/// within one, so a mirror resumes only from one it kept of this run.
-	epoch:        u64,
+	epoch:          u64,
 	/// What the clients following the panes' attention were told
 	/// ([`Daemon::attention_due`]).
-	feed:         Feed,
+	feed:           Feed,
 	/// The panes' remote live audio: their typists, endpoints and calls
 	/// ([`live`]).
-	live:         live::Lives,
+	live:           live::Lives,
 	/// The grants phones gave this host and what they were pushed
 	/// ([`Daemon::push_due`]).
 	#[cfg(hosts)]
-	push:         push::Pushes,
+	push:           push::Pushes,
 }
 
 /// What every pane's screen gets: the user's settings until a window says
@@ -1028,13 +1054,11 @@ async fn connection(
 	if !notes.send(Note::Joined(id, frames, pid)) {
 		return;
 	}
-	let (reader, mut writer) = tokio::io::split(stream);
+	let (reader, writer) = tokio::io::split(stream);
+	let mut writer = tokio::io::BufWriter::with_capacity(64 << 10, writer);
 	let drain = async {
-		while let Ok(frame) = queue.recv_async().await {
-			if let Err(error) = frame.bytes.write_to(&mut writer).await {
-				tracing::debug!(id, error = %error, "daemon client writer ended");
-				break;
-			}
+		if let Err(error) = queue.drain_to(&mut writer).await {
+			tracing::debug!(id, error = %error, "daemon client writer ended");
 		}
 		let _ = writer.shutdown().await;
 	};
@@ -1073,10 +1097,13 @@ async fn connection(
 
 /// Reads a window's requests in order until it leaves; the first picks
 /// the connection's protocol.
-async fn read_requests(id: u64, mut reader: impl tokio::io::AsyncRead + Unpin, notes: &Notes) {
+async fn read_requests(id: u64, reader: impl tokio::io::AsyncRead + Unpin, notes: &Notes) {
+	const REQUEST_SLAB: usize = 16 << 10;
+	let mut reader = tokio::io::BufReader::with_capacity(REQUEST_SLAB, reader);
+	let mut slab = bytes::BytesMut::with_capacity(REQUEST_SLAB);
 	let mut is_json = None;
 	loop {
-		let payload = match wire::read_frame_async(&mut reader).await {
+		let payload = match wire::read_frame_bytes_async(&mut reader, &mut slab, REQUEST_SLAB).await {
 			Ok(payload) => payload,
 			Err(error) => {
 				if !matches!(
@@ -1125,7 +1152,7 @@ async fn read_requests(id: u64, mut reader: impl tokio::io::AsyncRead + Unpin, n
 
 /// Decodes one request on the IO driver for small frames, or the CPU pool for
 /// large ones.
-fn decode_request(id: u64, payload: Vec<u8>, is_json: bool) -> Result<Note, DecodeError> {
+fn decode_request(id: u64, payload: Bytes, is_json: bool) -> Result<Note, DecodeError> {
 	let _span = tracing::trace_span!(
 		"daemon_decode",
 		id,
@@ -1143,7 +1170,7 @@ fn decode_request(id: u64, payload: Vec<u8>, is_json: bool) -> Result<Note, Deco
 			json::Message::Stencil { id: op_id } => Note::Stencil { client: id, id: op_id },
 		})
 	} else {
-		Request::decode(Bytes::from(payload)).map(|request| Note::Request(id, request))
+		Request::decode(payload).map(|request| Note::Request(id, request))
 	}
 }
 
@@ -1182,6 +1209,8 @@ impl Daemon {
 			closed: VecDeque::new(),
 			retired: HashMap::new(),
 			sleep_states: HashMap::new(),
+			replay_cursors: HashMap::new(),
+			pending_panes: VecDeque::new(),
 			clients: HashMap::new(),
 			waits: Vec::new(),
 			windows: Windows {
@@ -1537,32 +1566,135 @@ impl Daemon {
 		if pane.password == Some(on) {
 			return;
 		}
+		let first_off = pane.password.is_none() && !on;
 		pane.password = Some(on);
+		if first_off {
+			return;
+		}
 		self.tell_pane(id, &Reply::PasswordInput { pane: id, on });
 		self.update_sleep_state(id);
 	}
 
-	/// [`Daemon::check_password`] for every pane whose windows' news is old.
+	/// Immediately checks password-input state for the live non-shadow panes
+	/// shown by active window client `from` (e.g. on focus, visibility, or
+	/// foreground presence transitions).
+	fn check_passwords_for_client(&mut self, from: u64) {
+		let Some(client) = self.clients.get(&from) else {
+			return;
+		};
+		if !client.conn.ready || !client.conn.kind.is_window() {
+			return;
+		}
+		#[cfg(hosts)]
+		if client.away {
+			return;
+		}
+		let panes: Vec<u64> = if client.view.said {
+			client.view.shown.clone()
+		} else {
+			self
+				.panes
+				.iter()
+				.filter(|(_, p)| p.shadow.is_none() && client.key.sees(&p.window))
+				.map(|(&id, _)| id)
+				.collect()
+		};
+		for id in panes {
+			if self.panes.get(&id).is_some_and(|p| {
+				p.shadow.is_none() && p.open && p.exited.is_none() && p.sleep.is_awake()
+			}) {
+				self.check_password(id);
+			}
+		}
+	}
+
+	/// Whether `client` is an active ready window currently showing `pane` of
+	/// window key `window`.
 	#[cfg(unix)]
-	fn check_passwords(&mut self) {
-		let changed: Vec<u64> = self
+	fn client_shows_pane(client: &Client, pane: u64, window: &str) -> bool {
+		if !client.conn.ready || !client.conn.kind.is_window() {
+			return false;
+		}
+		#[cfg(hosts)]
+		if client.away {
+			return false;
+		}
+		if client.view.said {
+			client.view.shown.contains(&pane)
+		} else {
+			client.key.sees(window)
+		}
+	}
+
+	/// Whether `pane` is currently shown by any active non-away ready window.
+	#[cfg(unix)]
+	fn pane_shown_active(&self, id: u64, pane: &Pane) -> bool {
+		self
+			.clients
+			.values()
+			.any(|c| Self::client_shows_pane(c, id, &pane.window))
+	}
+
+	/// Whether `pane` warrants a periodic `tcgetattr` poll at `now`: an awake,
+	/// live, non-shadow pane that either is currently in password-input mode
+	/// (`pane.password == Some(true)`) or is shown in an active non-away
+	/// window and had input or PTY output within [`PASSWORD_SETTLE`].
+	#[cfg(unix)]
+	fn pane_needs_password_poll(&self, id: u64, pane: &Pane, now: Instant) -> bool {
+		if pane.shadow.is_some() || !pane.open || pane.exited.is_some() || !pane.sleep.is_awake() {
+			return false;
+		}
+		if pane.password == Some(true) {
+			return true;
+		}
+		let recent = pane.wrote_at.max(pane.last_input_at);
+		now.saturating_duration_since(recent) < PASSWORD_SETTLE && self.pane_shown_active(id, pane)
+	}
+
+	/// Milliseconds until the next [`PASSWORD_EVERY`] poll when at least one
+	/// pane is in password mode or a shown pane is within [`PASSWORD_SETTLE`]
+	/// of recent I/O; `None` when all panes are idle or hidden (zero 5 Hz
+	/// wakeups).
+	#[cfg(unix)]
+	fn password_poll_wait(&self, asked: Instant, now: Instant) -> Option<i32> {
+		let needed = self
 			.panes
 			.iter()
-			.filter(|(_, p)| p.shadow.is_none() && p.password != Some(p.password_input()))
+			.any(|(&id, p)| self.pane_needs_password_poll(id, p, now));
+		if !needed {
+			return None;
+		}
+		let left = PASSWORD_EVERY
+			.saturating_sub(now.saturating_duration_since(asked))
+			.as_millis();
+		Some(i32::try_from(left).unwrap_or(i32::MAX))
+	}
+
+	/// [`Daemon::check_password`] for panes currently in password mode or
+	/// shown in an active non-away window within [`PASSWORD_SETTLE`] of recent
+	/// input or PTY output.
+	#[cfg(unix)]
+	fn check_passwords(&mut self, now: Instant) {
+		let active: Vec<u64> = self
+			.panes
+			.iter()
+			.filter(|&(&id, p)| self.pane_needs_password_poll(id, p, now))
 			.map(|(&id, _)| id)
 			.collect();
-		for id in changed {
+		for id in active {
 			self.check_password(id);
 		}
 	}
 
-	/// A window is attached: someone hears about the panes.
+	/// Piggybacks a 1 Hz `tcgetattr` check on [`CLAIM_CHECK`] for the focused
+	/// active window's awake shown pane(s) so delayed silent password prompts
+	/// (> [`PASSWORD_SETTLE`] after last I/O) still arm secure input before
+	/// the user types, with zero extra event-loop wakeups.
 	#[cfg(unix)]
-	fn watched(&self) -> bool {
-		self
-			.clients
-			.values()
-			.any(|c| c.conn.ready && c.conn.kind.is_window())
+	fn check_focused_passwords(&mut self) {
+		if let Some(focused) = self.windows.focused {
+			self.check_passwords_for_client(focused);
+		}
 	}
 
 	/// The loop: waits for the notes, applies requests, parses and tees
@@ -1574,56 +1706,90 @@ impl Daemon {
 		let mut followed = Instant::now();
 		let mut scanned = Instant::now();
 		let mut capabilities = Instant::now();
+		let mut last_maintenance = Instant::now();
 		#[cfg(unix)]
 		let mut asked = Instant::now();
 		loop {
-			// Closed pseudoterminals whose program has not been reaped yet
-			// are checked again shortly, as is a structure waiting to be
-			// saved.
-			// So are panes going to sleep or waking.
-			let reaping = self
-				.panes
-				.values()
-				.any(|p| p.sleep.is_awake() && !p.open && p.exited.is_none())
-				|| self.sleep_changing();
-			// Idle waits wake it when they may hold.
-			let paused = self.clients.values().any(|c| c.view.any_paused());
-			let timeout = if reaping || self.saves.relaid || paused {
-				50
+			let has_work = !self.pending_panes.is_empty() || !wakeup.rx.is_empty();
+			if has_work
+				&& last_maintenance.elapsed() < MAINTENANCE_EVERY
+				&& !self.life.stopping
+				&& self.life.upgrade.is_none()
+			{
+				// Hot PTY burst path: drain queued control notes and the next
+				// budgeted output slice without paying per-256 KiB poll/signal
+				// syscalls or periodic maintenance scans.
+				self.drain_notes(&wakeup.rx, None);
+				if self.life.stopping {
+					return End::Stopped(None);
+				}
+				if !self.pending_panes.is_empty() || !wakeup.rx.is_empty() {
+					continue;
+				}
+				#[cfg(unix)]
+				if let Some(signal) = stencil_os::signal::take().first(&STOP_SIGNALS) {
+					return End::Stopped(Some(signal));
+				}
 			} else {
-				self.idle_wait().map_or(1000, |ms| ms.min(1000))
-			};
-			// A held synchronized update or a predicted prompt times out
-			// on the screen itself, without output to wake the loop.
-			let timeout = self.sync_wait().map_or(timeout, |ms| timeout.min(ms));
-			// What changed too soon after the followers' last summary is
-			// told once it may be.
-			let timeout = self
-				.attention_wait(Instant::now())
-				.map_or(timeout, |ms| timeout.min(ms));
-			// A push held back while somebody looked goes when its time
-			// comes.
-			#[cfg(hosts)]
-			let timeout = self
-				.push_wait(Instant::now())
-				.map_or(timeout, |ms| timeout.min(ms));
-			// A daemon nobody watches does not poll the panes' terminals.
-			#[cfg(unix)]
-			let timeout = if self.watched() {
-				let left = PASSWORD_EVERY.saturating_sub(asked.elapsed()).as_millis();
-				timeout.min(i32::try_from(left).unwrap_or(i32::MAX))
-			} else {
-				timeout
-			};
-			if !self.wait(&wakeup, timeout) {
-				return End::Failed;
+				let now = Instant::now();
+				let timeout = if has_work {
+					0
+				} else {
+					// Closed pseudoterminals whose program has not been reaped yet
+					// are checked again shortly, as is a structure waiting to be
+					// saved.
+					// So are panes going to sleep or waking.
+					let reaping = self
+						.panes
+						.values()
+						.any(|p| p.sleep.is_awake() && !p.open && p.exited.is_none())
+						|| self.sleep_changing();
+					// Idle waits wake it when they may hold.
+					let paused = self.clients.values().any(|c| c.view.any_paused());
+					let timeout = if reaping || self.saves.relaid || paused {
+						50
+					} else {
+						self.idle_wait().map_or(1000, |ms| ms.min(1000))
+					};
+					// A held synchronized update or a predicted prompt times out
+					// on the screen itself, without output to wake the loop.
+					let timeout = self.sync_wait().map_or(timeout, |ms| timeout.min(ms));
+					// What changed too soon after the followers' last summary is
+					// told once it may be.
+					let timeout = self
+						.attention_wait(now)
+						.map_or(timeout, |ms| timeout.min(ms));
+					// A push held back while somebody looked goes when its time
+					// comes.
+					#[cfg(hosts)]
+					let timeout = self.push_wait(now).map_or(timeout, |ms| timeout.min(ms));
+					// Only poll `tcgetattr` while a focused/shown pane recently
+					// saw input or PTY output; idle/unfocused panes stay quiet.
+					#[cfg(unix)]
+					let timeout = self
+						.password_poll_wait(asked, now)
+						.map_or(timeout, |ms| timeout.min(ms));
+					timeout
+				};
+				if !self.wait(&wakeup, timeout) {
+					return End::Failed;
+				}
+				#[cfg(unix)]
+				if let Some(signal) = stencil_os::signal::take().first(&STOP_SIGNALS) {
+					return End::Stopped(Some(signal));
+				}
+				if (!self.pending_panes.is_empty() || !wakeup.rx.is_empty())
+					&& last_maintenance.elapsed() < MAINTENANCE_EVERY
+					&& !self.life.stopping
+					&& self.life.upgrade.is_none()
+				{
+					continue;
+				}
 			}
-			#[cfg(unix)]
-			if let Some(signal) = stencil_os::signal::take().first(&STOP_SIGNALS) {
-				return End::Stopped(Some(signal));
-			}
+			let now = Instant::now();
+			last_maintenance = now;
 			// Before the stop it may ask for.
-			self.restart_due(Instant::now());
+			self.restart_due(now);
 			if self.life.stopping {
 				return End::Stopped(None);
 			}
@@ -1638,18 +1804,20 @@ impl Daemon {
 				tracing::warn!(error = %error, ?handover, "cannot hand the daemon over");
 				self.send(from, &Reply::Error { id, error });
 			}
-			self.tray_due(Instant::now());
-			if checked.elapsed() >= CLAIM_CHECK {
+			self.tray_due(now);
+			if now.saturating_duration_since(checked) >= CLAIM_CHECK {
 				if !claim.held() {
 					return End::Orphaned;
 				}
-				checked = Instant::now();
+				checked = now;
+				#[cfg(unix)]
+				self.check_focused_passwords();
 			}
 			self.pump_due();
 			self.resume_deliveries();
 			self.reap();
 			self.poll_sleepers();
-			if capabilities.elapsed() >= Duration::from_secs(10) {
+			if now.saturating_duration_since(capabilities) >= Duration::from_secs(10) {
 				if self
 					.clients
 					.values()
@@ -1657,32 +1825,32 @@ impl Daemon {
 				{
 					self.refresh_sleep_states();
 				}
-				capabilities = Instant::now();
+				capabilities = now;
 			}
-			if scanned.elapsed() >= SCAN_EVERY {
+			if now.saturating_duration_since(scanned) >= SCAN_EVERY {
 				self.scan_idle();
-				scanned = Instant::now();
+				scanned = now;
 			}
-			if followed.elapsed() >= FOLLOW_EVERY {
+			if now.saturating_duration_since(followed) >= FOLLOW_EVERY {
 				self.follow_dirs();
-				followed = Instant::now();
+				followed = now;
 			}
 			#[cfg(hosts)]
 			self.sweep_carlys();
 			#[cfg(hosts)]
 			self.sweep_notebooks();
-			self.sweep_sqlites(Instant::now());
+			self.sweep_sqlites(now);
 			#[cfg(unix)]
-			if asked.elapsed() >= PASSWORD_EVERY && self.watched() {
-				self.check_passwords();
-				asked = Instant::now();
+			if now.saturating_duration_since(asked) >= PASSWORD_EVERY {
+				self.check_passwords(now);
+				asked = now;
 			}
 			self.answer_waits();
-			self.attention_due(Instant::now());
+			self.attention_due(now);
 			#[cfg(hosts)]
-			self.push_due(Instant::now());
+			self.push_due(now);
 			self.autosave();
-			if self.idled_out(Instant::now()) {
+			if self.idled_out(now) {
 				return End::Idle;
 			}
 		}
@@ -1742,10 +1910,12 @@ impl Daemon {
 	}
 
 	/// Sleeps until the wake socket is poked (at most `timeout`
-	/// milliseconds), then applies every note waiting; false when polling
-	/// fails.
+	/// milliseconds), then applies waiting notes within the per-tick fairness
+	/// budget; false when polling fails.
 	#[cfg(unix)]
 	fn wait(&mut self, wakeup: &Wakeup, timeout: i32) -> bool {
+		let has_work = !self.pending_panes.is_empty() || !wakeup.rx.is_empty();
+		let timeout = if has_work { 0 } else { timeout };
 		// The stop signals' socket too ([`STOP_SIGNALS`]; -1, skipped, in a
 		// daemon that does not catch them): the loop takes them after.
 		let signals = stencil_os::signal::fd().map_or(-1, |fd| fd.as_raw_fd());
@@ -1761,28 +1931,83 @@ impl Daemon {
 		}
 		if fds[0].revents != 0 {
 			drain(&wakeup.poke);
-			while let Ok(note) = wakeup.rx.try_recv() {
-				self.note(note);
-			}
+		}
+		if fds[0].revents != 0 || has_work {
+			self.drain_notes(&wakeup.rx, None);
 		}
 		true
 	}
 
 	/// Sleeps until a note arrives (at most `timeout` milliseconds), then
-	/// applies it and every other waiting. False when no thread can send
-	/// any more.
+	/// applies waiting notes within the per-tick fairness budget. False when
+	/// no thread can send any more.
 	#[cfg(windows)]
 	fn wait(&mut self, wakeup: &Wakeup, timeout: i32) -> bool {
+		if !self.pending_panes.is_empty() || !wakeup.rx.is_empty() {
+			self.drain_notes(&wakeup.rx, None);
+			return true;
+		}
 		let timeout = Duration::from_millis(u64::try_from(timeout).unwrap_or(0));
 		match wakeup.rx.recv_timeout(timeout) {
-			Ok(note) => self.note(note),
+			Ok(note) => self.drain_notes(&wakeup.rx, Some(note)),
 			Err(RecvTimeoutError::Timeout) => return true,
 			Err(_) => return false,
 		}
-		while let Ok(note) = wakeup.rx.try_recv() {
-			self.note(note);
-		}
 		true
+	}
+
+	/// Drains queued control notes first (so keystrokes, RPCs, and flow-control
+	/// credit never wait behind flooded PTY output), then pumps pending panes
+	/// round-robin within [`OUTPUT_TICK_BYTES`] and [`OUTPUT_TICK_CHUNKS`]
+	/// before yielding back to the main event loop.
+	fn drain_notes(&mut self, rx: &Receiver<Note>, first: Option<Note>) {
+		let mut applied = 0usize;
+		let drain_control = |this: &mut Self, applied: &mut usize, initial: Option<Note>| {
+			if let Some(note) = initial {
+				match note {
+					Note::Pane(pane) => {
+						if !this.pending_panes.contains(&pane) {
+							this.pending_panes.push_back(pane);
+						}
+					},
+					other => {
+						this.note(other);
+						*applied += 1;
+					},
+				}
+			}
+			while *applied < CONTROL_TICK_LIMIT && !this.life.stopping {
+				match rx.try_recv() {
+					Ok(Note::Pane(pane)) => {
+						if !this.pending_panes.contains(&pane) {
+							this.pending_panes.push_back(pane);
+						}
+					},
+					Ok(note) => {
+						this.note(note);
+						*applied += 1;
+					},
+					Err(_) => break,
+				}
+			}
+		};
+
+		drain_control(self, &mut applied, first);
+		let mut parsed_bytes = 0usize;
+		let mut chunks = 0usize;
+		while chunks < OUTPUT_TICK_CHUNKS && parsed_bytes < OUTPUT_TICK_BYTES && !self.life.stopping {
+			let Some(id) = self.pending_panes.pop_front() else {
+				break;
+			};
+			parsed_bytes += self.pane_wrote_budgeted(id);
+			chunks += 1;
+			if self.panes.get(&id).is_some_and(|p| p.term.backlogged())
+				&& !self.pending_panes.contains(&id)
+			{
+				self.pending_panes.push_back(id);
+			}
+			drain_control(self, &mut applied, None);
+		}
 	}
 
 	/// Milliseconds until the first idle wait may hold (the loop wakes for
@@ -1838,7 +2063,13 @@ impl Daemon {
 	/// what it queued ([`Daemon::output`]) and notes a closed
 	/// pseudoterminal, whose program the loop then reaps.
 	fn pane_wrote(&mut self, id: u64) {
-		self.output(id);
+		let _ = self.pane_wrote_budgeted(id);
+	}
+
+	/// Like [`Daemon::pane_wrote`], returning how many output bytes were
+	/// parsed for event-loop fairness budgeting.
+	fn pane_wrote_budgeted(&mut self, id: u64) -> usize {
+		let parsed = self.output_parsed(id);
 		if let Some(pane) = self.panes.get_mut(&id)
 			&& pane.open
 			&& pane.term.output_closed()
@@ -1846,6 +2077,17 @@ impl Daemon {
 			tracing::debug!(id, "pane pty output ended");
 			pane.open = false;
 		}
+		parsed
+	}
+
+	/// Records that at least one [`wire::PULL_LEVEL`] window now holds output
+	/// cursor `seq` for `pane`.
+	fn note_replay_cursor(&mut self, pane: u64, seq: u64) {
+		self
+			.replay_cursors
+			.entry(pane)
+			.and_modify(|cursor| *cursor = (*cursor).max(seq))
+			.or_insert(seq);
 	}
 
 	/// The surface clock sample (ms since [`Self::started`], with the
@@ -1867,37 +2109,64 @@ impl Daemon {
 	/// decode those either; older windows get the output raw. Only the forms
 	/// some window takes are made.
 	fn output(&mut self, id: u64) {
+		let _ = self.output_parsed(id);
+	}
+
+	/// [`Daemon::output`], returning the number of PTY bytes parsed in this
+	/// pump.
+	fn output_parsed(&mut self, id: u64) -> usize {
 		let _span = tracing::trace_span!("daemon_output", id).entered();
 		// A pane asleep, going to sleep or waking tees nothing.
 		if self.panes.get(&id).is_some_and(|p| !p.sleep.is_awake()) {
 			self.sleeper_output(id);
-			return;
+			if let Some(pane) = self.panes.get_mut(&id) {
+				pane.term.discard_imageless_tee();
+			}
+			return 0;
 		}
 		let clock = self.clock();
 		let recorded = self.cast_takes(id);
 		let Some(pane) = self.panes.get_mut(&id) else {
-			return;
+			return 0;
 		};
 		// A tmux pane's mirror reaches only the windows that know them.
 		let shadow = pane.shadow.is_some();
 		let floor = if shadow { wire::TMUX_LEVEL } else { 0 };
-		let mut tee = output_tee(&self.clients, &pane.window, floor);
+		let mut tee = output_tee(&self.clients, id, &pane.window, floor);
 		// A recording takes the output as the program wrote it.
 		let raw_wanted = tee.raw.is_some();
 		if recorded {
 			tee.raw.get_or_insert_default();
 		}
-		// The form windows pulling their screens get, attached or not: one
-		// resuming takes what it missed from it ([`Pane::sent`]).
-		tee.imageless.get_or_insert_default();
+		// Only materialize the imageless stream when a live viewer needs it or
+		// a previously synced pulling window still has a replayable cursor in
+		// [`Pane::sent`]. Unsynced background panes and detached panes past
+		// [`replay::REPLAY_CAP`] skip the copy and replay framing altogether.
+		let live_imageless = tee.imageless.is_some();
+		let replay_imageless = self.replay_cursors.get(&id).is_some_and(|&cursor| {
+			pane
+				.sent
+				.since_for(self.epoch, pane.seq, self.epoch, Some(cursor))
+				.is_some()
+		});
+		let imageless_wanted = live_imageless || replay_imageless;
+		if imageless_wanted {
+			tee.imageless.get_or_insert_default();
+		} else {
+			self.replay_cursors.remove(&id);
+		}
 		pane.term.set_surface_clock(clock);
 		pane.term.pump_tee(&mut tee);
+		if !imageless_wanted {
+			pane.term.discard_imageless_tee();
+		}
+		let parsed = tee.parsed;
 		let blobs = pane.term.screen_mut().take_relayed_blobs();
 		let images = pane.term.screen_mut().take_relayed_images();
 		// A `tmux -CC` client's control mode ([`cc`]).
 		let control = pane.term.screen_mut().take_tmux_control();
-		if tee.parsed == 0 && blobs.is_empty() && images.is_empty() {
-			return;
+		if parsed == 0 && blobs.is_empty() && images.is_empty() {
+			return 0;
 		}
 		self.saves.dirty = true;
 		pane.state_dirty = true;
@@ -1916,7 +2185,7 @@ impl Daemon {
 			self.prompt_observe(id, state, new_prompt);
 		}
 		let Some(pane) = self.panes.get_mut(&id) else {
-			return;
+			return parsed;
 		};
 		if pane.typed.as_ref().is_some_and(|t| t.line.is_some())
 			&& state::at_prompt(pane.term.screen())
@@ -1936,17 +2205,36 @@ impl Daemon {
 			let bytes = Bytes::from(bytes.filter(|bytes| !bytes.is_empty())?);
 			Some(Reply::Output { pane: id, bytes, seq, credit: 0 })
 		};
-		// Each output reaches a window that pulls, if only as its count, so
-		// the last one it applied says exactly where it is.
-		let bytes = Bytes::from(tee.imageless.unwrap_or_default());
-		if blobs.is_empty() && images.is_empty() {
-			let empty = bytes.is_empty();
-			let imageless = Reply::Output { pane: id, bytes, seq, credit: 0 };
-			self.tell_pane_at(id, &imageless, |level| {
-				imaged(level) && (level >= wire::PULL_LEVEL || !empty)
-			});
+		if imageless_wanted {
+			// Each output reaches a window that pulls, if only as its count, so
+			// the last one it applied says exactly where it is.
+			let bytes = Bytes::from(tee.imageless.unwrap_or_default());
+			if blobs.is_empty() && images.is_empty() {
+				let empty = bytes.is_empty();
+				let imageless = Reply::Output { pane: id, bytes, seq, credit: 0 };
+				self.tell_pane_at(id, &imageless, |level| {
+					imaged(level) && (level >= wire::PULL_LEVEL || !empty)
+				});
+			} else {
+				self.tell_asset_output(id, floor, blobs, images, Some(bytes));
+			}
+			if live_imageless
+				&& self.panes.get(&id).is_some_and(|pane| {
+					self.clients.values().any(|c| {
+						c.conn.ready
+							&& c.pulls()
+							&& c.key.sees(&pane.window)
+							&& c.conn.version >= floor
+							&& c.hears(id)
+							&& !c.pane_paused(id)
+					})
+				}) {
+				self.note_replay_cursor(id, seq);
+			}
+		} else if !blobs.is_empty() && tee.blobless.is_some() {
+			self.tell_asset_output(id, floor, blobs, Vec::new(), None);
 		} else {
-			self.tell_asset_output(id, floor, blobs, images, bytes);
+			pane.sent.gap(seq, true);
 		}
 		if let Some(blobless) = output(tee.blobless) {
 			self.tell_pane_at(id, &blobless, |level| blobbed(level) && !imaged(level));
@@ -2033,6 +2321,7 @@ impl Daemon {
 		{
 			self.check_password(id);
 		}
+		parsed
 	}
 
 	/// Deliver a pump's extracted assets before their output marker. A
@@ -2044,7 +2333,7 @@ impl Daemon {
 		floor: u32,
 		blobs: Vec<RelayedBlob>,
 		images: Vec<RelayedImage>,
-		bytes: Bytes,
+		bytes: Option<Bytes>,
 	) {
 		let pane = self.panes.get_mut(&id).expect("output's pane");
 		let seq = pane.seq;
@@ -2089,6 +2378,15 @@ impl Daemon {
 			))
 			.map(|reply| shared_frame(&reply, limit))
 			.collect();
+		let Some(bytes) = bytes else {
+			for (_, client) in viewers {
+				if !client.metered() && client.conn.version < wire::IMAGE_LEVEL {
+					send_unmetered_assets(&client.conn.tx, &assets[..blob_count], None);
+				}
+			}
+			pane.sent.gap(seq, true);
+			return;
+		};
 		let empty = bytes.is_empty();
 		let output = Reply::Output { pane: id, bytes, seq, credit: 0 };
 		let plain = shared_frame(&output, limit);
@@ -2876,6 +3174,9 @@ impl Daemon {
 				if changed && window {
 					self.refresh_terminal_themes();
 				}
+				if window {
+					self.check_passwords_for_client(from);
+				}
 			},
 			Request::Stop => {
 				let may = self
@@ -2964,6 +3265,7 @@ impl Daemon {
 				for pane in wake {
 					let _ = self.wake_for(from, pane);
 				}
+				self.check_passwords_for_client(from);
 			},
 			Request::LiveAudio => self.live_offered(from),
 			Request::LiveReply { pane, call, op, sdp, error } => {
@@ -2992,7 +3294,12 @@ impl Daemon {
 			#[cfg(hosts)]
 			Request::PushRevoke { grant } => self.push_revoke(from, &grant),
 			#[cfg(hosts)]
-			Request::Presence { active } => self.presence(from, active),
+			Request::Presence { active } => {
+				self.presence(from, active);
+				if active {
+					self.check_passwords_for_client(from);
+				}
+			},
 			// A phone's daemon serves no phones: it keeps no grant and
 			// pushes to nobody.
 			#[cfg(not(hosts))]
@@ -3265,7 +3572,10 @@ impl Daemon {
 	/// Delivers previously accepted input, including after its sender left.
 	fn deliver_input(&mut self, from: u64, request: Request) {
 		match request {
-			Request::Input { pane, bytes } => self.input(from, pane, &bytes),
+			Request::Input { pane, bytes } => {
+				self.input(from, pane, &bytes);
+				self.check_password(pane);
+			},
 			Request::Key { pane, .. } | Request::Mouse { pane, .. } | Request::Paste { pane, .. }
 				if self.is_gateway(pane) => {},
 			Request::Key { pane, key, mods } => {
@@ -3273,6 +3583,7 @@ impl Daemon {
 					p.last_input_at = Instant::now();
 					let _ = p.term.press(key, mods);
 				}
+				self.check_password(pane);
 			},
 			Request::Mouse { pane, action, button, col, row, mods } => {
 				if let Some(p) = self.panes.get_mut(&pane) {
@@ -3289,7 +3600,10 @@ impl Daemon {
 					});
 				}
 			},
-			Request::Paste { pane, text, flavors } => self.paste(pane, &text, flavors),
+			Request::Paste { pane, text, flavors } => {
+				self.paste(pane, &text, flavors);
+				self.check_password(pane);
+			},
 			_ => unreachable!("only pane input is delivered"),
 		}
 	}
@@ -3895,10 +4209,12 @@ impl Daemon {
 		level: impl Fn(u32) -> bool,
 		restart_id: u64,
 	) {
-		let Some(p) = self.panes.get(&pane) else {
+		let Some(p) = self.panes.get_mut(&pane) else {
 			return;
 		};
+		p.term.discard_imageless_tee();
 		let window = p.window.clone();
+		let mut pulled = false;
 		for client in self.clients.values_mut() {
 			if client.conn.ready
 				&& client.pulls()
@@ -3907,6 +4223,7 @@ impl Daemon {
 			{
 				let metered = client.metered();
 				client.view.start(pane, metered);
+				pulled = true;
 			}
 		}
 		let screen = p.term.screen();
@@ -3967,6 +4284,9 @@ impl Daemon {
 			}) {
 				let _ = client.conn.tx.send_frame(frame.clone());
 			}
+		}
+		if pulled {
+			self.note_replay_cursor(pane, seq);
 		}
 	}
 
@@ -4051,72 +4371,75 @@ impl Daemon {
 				screen.save()
 			}
 		};
-		let mut saved = None;
-		let replay = p
-			.sent
-			.since_for(current, p.seq, epoch, have)
-			.filter(|frames| {
-				let size: usize = frames.clone().map(SharedFrame::len).sum();
-				size <= CHEAP_REPLAY || {
-					if live_checkpoint && !p.term.screen().can_save_live() {
-						return true;
-					}
-					let screen = save_screen(p.term.screen());
-					let cheaper = size < screen.len();
-					saved = Some(screen);
-					cheaper
-				}
-			});
 		let mut frames = Vec::new();
-		let replayed = replay.is_some();
-		let screen = p.term.screen();
-		let (lines, generation) = if let Some(replay) = replay {
-			frames.extend(replay.cloned());
-			(0, 0)
-		} else {
-			if live_checkpoint && !screen.can_save_live() {
-				if let Some(client) = self.clients.get_mut(&from) {
-					client.view.pause(pane, u64::MAX);
+		let (replayed, lines, generation) = {
+			let mut saved = None;
+			let replay = p
+				.sent
+				.since_for(current, p.seq, epoch, have)
+				.filter(|frames| {
+					let size: usize = frames.clone().map(SharedFrame::len).sum();
+					size <= CHEAP_REPLAY || {
+						if live_checkpoint && !p.term.screen().can_save_live() {
+							return true;
+						}
+						let screen = save_screen(p.term.screen());
+						let cheaper = size < screen.len();
+						saved = Some(screen);
+						cheaper
+					}
+				});
+			let replayed = replay.is_some();
+			let screen = p.term.screen();
+			let (lines, generation) = if let Some(iter) = replay {
+				frames.extend(iter.cloned());
+				(0, 0)
+			} else {
+				if live_checkpoint && !screen.can_save_live() {
+					if let Some(client) = self.clients.get_mut(&from) {
+						client.view.pause(pane, u64::MAX);
+					}
+					return;
 				}
-				return;
-			}
-			let screen_bytes = Bytes::from(saved.unwrap_or_else(|| save_screen(screen)));
-			let screen_bytes = if client.metered() {
-				let Some(body) = checkpoint_body(
-					&mut frames,
+				let screen_bytes = Bytes::from(saved.unwrap_or_else(|| save_screen(screen)));
+				let screen_bytes = if client.metered() {
+					let Some(body) = checkpoint_body(
+						&mut frames,
+						pane,
+						screen_bytes,
+						wire::MAX_FRAME,
+						wire::MAX_CHECKPOINT,
+					) else {
+						tracing::warn!(from, pane, "terminal checkpoint exceeds its size limit");
+						client.conn.tx.disconnect();
+						return;
+					};
+					body
+				} else {
+					screen_bytes
+				};
+				let snapshot = Reply::Snapshot {
 					pane,
-					screen_bytes,
-					wire::MAX_FRAME,
-					wire::MAX_CHECKPOINT,
-				) else {
-					tracing::warn!(from, pane, "terminal checkpoint exceeds its size limit");
+					cols: screen.cols(),
+					rows: screen.rows(),
+					exited: p.exited,
+					keep_open: p.keep_open,
+					screen: screen_bytes,
+					instance: p.instance,
+					restart_id: 0,
+				};
+				let Some(frame) = shared_frame(&snapshot, wire::MAX_FRAME + size_of::<u32>()) else {
+					tracing::warn!(from, pane, "terminal checkpoint exceeds the daemon frame limit");
 					client.conn.tx.disconnect();
 					return;
 				};
-				body
-			} else {
-				screen_bytes
+				frames.push(frame);
+				let password = Reply::PasswordInput { pane, on: p.password_input() };
+				frames.extend(framed(&password).map(SharedFrame::from));
+				frames.extend(view.as_ref().and_then(framed).map(SharedFrame::from));
+				(scrollback_end(screen), numbering)
 			};
-			let snapshot = Reply::Snapshot {
-				pane,
-				cols: screen.cols(),
-				rows: screen.rows(),
-				exited: p.exited,
-				keep_open: p.keep_open,
-				screen: screen_bytes,
-				instance: p.instance,
-				restart_id: 0,
-			};
-			let Some(frame) = shared_frame(&snapshot, wire::MAX_FRAME + size_of::<u32>()) else {
-				tracing::warn!(from, pane, "terminal checkpoint exceeds the daemon frame limit");
-				client.conn.tx.disconnect();
-				return;
-			};
-			frames.push(frame);
-			let password = Reply::PasswordInput { pane, on: p.password_input() };
-			frames.extend(framed(&password).map(SharedFrame::from));
-			frames.extend(view.as_ref().and_then(framed).map(SharedFrame::from));
-			(scrollback_end(screen), numbering)
+			(replayed, lines, generation)
 		};
 		#[cfg(hosts)]
 		if client.conn.version >= wire::PLUGIN_UI_LEVEL
@@ -4155,8 +4478,12 @@ impl Daemon {
 			return;
 		};
 		frames.push(done.into());
+		let seq = p.seq;
 		let client = self.clients.get_mut(&from).expect("syncing viewer");
 		Self::send_sync(client, pane, frames, resuming, have);
+		if client.view.synced(pane) && !client.pane_paused(pane) {
+			self.note_replay_cursor(pane, seq);
+		}
 		tracing::debug!(id = from, pane, replayed, "pane sync attempted");
 	}
 
@@ -4707,18 +5034,20 @@ const fn request_kind(request: &Request) -> &'static str {
 	}
 }
 
-/// The forms of a pane's output the windows of window key `window` among
-/// `clients` take (those [`Daemon::broadcast_at`] reaches): raw below
-/// [`wire::BLOB_LEVEL`], blobless below [`wire::IMAGE_LEVEL`], imageless
-/// from there; none without windows. Windows below protocol level `floor`
-/// get none.
-fn output_tee(clients: &HashMap<u64, Client>, window: &str, floor: u32) -> Tee {
+/// The forms of pane `pane`'s output the windows of window key `window` among
+/// `clients` actively take right now (those [`Daemon::broadcast_at`] reaches
+/// without being paused): raw below [`wire::BLOB_LEVEL`], blobless below
+/// [`wire::IMAGE_LEVEL`], imageless from there; none without active viewers.
+/// Windows below protocol level `floor` get none.
+fn output_tee(clients: &HashMap<u64, Client>, pane: u64, window: &str, floor: u32) -> Tee {
 	let mut tee = Tee::default();
 	for client in clients.values() {
 		if client.conn.ready
 			&& client.conn.kind.is_window()
 			&& client.key.sees(window)
 			&& client.conn.version >= floor
+			&& client.hears(pane)
+			&& !client.pane_paused(pane)
 		{
 			let form = if client.conn.version >= wire::IMAGE_LEVEL {
 				&mut tee.imageless
@@ -5129,3 +5458,184 @@ fn drain(mut poke: &UnixStream) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod review_tests {
+	use super::*;
+
+	const fn window_hello(version: u32) -> Request {
+		Request::Hello {
+			version,
+			identity: None,
+			kind: ClientKind::Window,
+			window: String::new(),
+			fresh: false,
+			every: false,
+			native: false,
+		}
+	}
+
+	fn output_bytes(replies: Vec<Reply>, pane: u64) -> Vec<u8> {
+		let mut out = Vec::new();
+		for reply in replies {
+			if let Reply::Output { pane: p, bytes, .. } = reply
+				&& p == pane
+			{
+				out.extend_from_slice(&bytes);
+			}
+		}
+		out
+	}
+
+	#[test]
+	fn imageless_tee_discards_stale_escape_and_apc_across_detached_gap() {
+		for (incomplete, detached_tail) in [
+			(b"first\x1b_stale".as_slice(), b"\x1b\\middle".as_slice()),
+			(b"first\x1b".as_slice(), b"[31mred".as_slice()),
+		] {
+			let (_, notes) = channel().expect("channel");
+			let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+			let pane = 1;
+			tests::fed_pane(&mut daemon, pane, "");
+
+			// Live imageless viewer without a PULL_LEVEL replay cursor so
+			// disconnecting drops imageless_wanted to false immediately.
+			let first = tests::join(&mut daemon, 1);
+			daemon.note(Note::Request(1, window_hello(wire::IMAGE_LEVEL)));
+			tests::heard(&first);
+
+			tests::written(&mut daemon, pane, incomplete);
+			assert_eq!(output_bytes(tests::heard(&first), pane), b"first");
+
+			// Transition Some -> None across the rest of the incomplete
+			// ESC/APC sequence.
+			daemon.note(Note::Gone(1));
+			tests::written(&mut daemon, pane, detached_tail);
+
+			// Transition None -> Some: the next live viewer must receive only
+			// the new output without stale held ESC/APC bytes prepended.
+			let second = tests::join(&mut daemon, 2);
+			daemon.note(Note::Request(2, window_hello(wire::VERSION)));
+			daemon.note(Note::Request(2, Request::Sync { pane, epoch: 0, have: None }));
+			tests::heard(&second);
+
+			tests::written(&mut daemon, pane, b"after");
+			assert_eq!(output_bytes(tests::heard(&second), pane), b"after");
+		}
+	}
+
+	#[test]
+	fn drop_pane_cleans_replay_cursors_and_pending_panes() {
+		let (_, notes) = channel().expect("channel");
+		let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+		tests::fed_pane(&mut daemon, 1, "");
+		tests::fed_pane(&mut daemon, 2, "");
+		daemon.replay_cursors.insert(1, 5);
+		daemon.replay_cursors.insert(2, 7);
+		daemon.pending_panes.push_back(1);
+		daemon.pending_panes.push_back(2);
+
+		assert!(daemon.drop_pane(1).is_some());
+		assert!(!daemon.replay_cursors.contains_key(&1));
+		assert_eq!(daemon.replay_cursors.get(&2), Some(&7));
+		assert_eq!(daemon.pending_panes.iter().copied().collect::<Vec<_>>(), [2]);
+	}
+
+	#[test]
+	fn drain_notes_bounds_control_tick_limit_across_pane_chunks() {
+		let (wakeup, notes) = channel().expect("channel");
+		let tx = notes.tx.clone();
+		let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+		tests::fed_pane(&mut daemon, 1, "");
+		tests::fed_pane(&mut daemon, 2, "");
+		for pane in [1, 2] {
+			if let Some(inbox) = &daemon.panes[&pane].inbox {
+				inbox.push(b"hi");
+			}
+			daemon.pending_panes.push_back(pane);
+		}
+		for i in 0..(CONTROL_TICK_LIMIT * 2) {
+			tx.send(Note::Gone(10_000 + i as u64)).expect("queued");
+		}
+
+		daemon.drain_notes(&wakeup.rx, None);
+
+		let mut remaining = 0usize;
+		while wakeup.rx.try_recv().is_ok() {
+			remaining += 1;
+		}
+		assert_eq!(remaining, CONTROL_TICK_LIMIT);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn password_poll_stops_when_panes_are_idle_or_unfocused() {
+		let (_, notes) = channel().expect("channel");
+		let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+		tests::fed_pane(&mut daemon, 1, "");
+		tests::fed_pane(&mut daemon, 2, "");
+		let _w1 = tests::join(&mut daemon, 10);
+		daemon.note(Note::Request(10, window_hello(wire::VERSION)));
+		daemon.note(Note::Request(10, Request::Shown { panes: vec![1] }));
+		daemon.note(Note::Request(10, Request::Focus));
+
+		let now = Instant::now();
+		let asked = now;
+		// Shown pane with recent activity polls at PASSWORD_EVERY.
+		assert!(daemon.password_poll_wait(asked, now).is_some());
+		// Hidden pane 2 is not polled even while fresh.
+		assert!(!daemon.pane_needs_password_poll(2, &daemon.panes[&2], now));
+
+		// Past PASSWORD_SETTLE without I/O (and no active password prompt),
+		// idle polling stops completely.
+		let later = now + PASSWORD_SETTLE + Duration::from_millis(1);
+		assert_eq!(daemon.password_poll_wait(asked, later), None);
+
+		// While `pane.password == Some(true)`, polling stays active even past
+		// PASSWORD_SETTLE and stops again once password mode clears.
+		daemon.panes.get_mut(&1).expect("pane 1").password = Some(true);
+		assert!(daemon.pane_needs_password_poll(1, &daemon.panes[&1], later));
+		assert!(daemon.password_poll_wait(asked, later).is_some());
+		daemon.panes.get_mut(&1).expect("pane 1").password = Some(false);
+		assert!(!daemon.pane_needs_password_poll(1, &daemon.panes[&1], later));
+		assert_eq!(daemon.password_poll_wait(asked, later), None);
+
+		// A keystroke on the shown pane immediately re-arms settling.
+		daemon.note(Note::Request(10, Request::Input { pane: 1, bytes: Bytes::from_static(b"a") }));
+		assert!(daemon.password_poll_wait(asked, Instant::now()).is_some());
+
+		// Focusing another window while window 10 still shows pane 1 keeps
+		// settling active for the unfocused active window's shown pane.
+		let _w2 = tests::join(&mut daemon, 20);
+		daemon.note(Note::Request(20, window_hello(wire::VERSION)));
+		daemon.note(Note::Request(20, Request::Shown { panes: Vec::new() }));
+		daemon.note(Note::Request(20, Request::Focus));
+		assert!(daemon.pane_needs_password_poll(1, &daemon.panes[&1], Instant::now()));
+		assert!(daemon.password_poll_wait(asked, Instant::now()).is_some());
+
+		// Hiding pane 1 in window 10 stops polling.
+		daemon.note(Note::Request(10, Request::Shown { panes: Vec::new() }));
+		assert_eq!(daemon.password_poll_wait(asked, Instant::now()), None);
+
+		// Showing pane 1 again in window 10 resumes polling while active, and
+		// Presence { active: false } silences it on hosts.
+		daemon.note(Note::Request(10, Request::Shown { panes: vec![1] }));
+		daemon.note(Note::Request(10, Request::Focus));
+		assert!(daemon.password_poll_wait(asked, Instant::now()).is_some());
+		#[cfg(hosts)]
+		{
+			daemon.note(Note::Request(10, Request::Presence { active: false }));
+			assert_eq!(daemon.password_poll_wait(asked, Instant::now()), None);
+			daemon.note(Note::Request(10, Request::Presence { active: true }));
+			assert!(daemon.password_poll_wait(asked, Instant::now()).is_some());
+		}
+
+		// The 1 Hz CLAIM_CHECK piggyback checks the focused window's awake
+		// shown pane even past PASSWORD_SETTLE without adding any wakeup.
+		daemon.panes.get_mut(&1).expect("pane 1").password = None;
+		daemon.panes.get_mut(&2).expect("pane 2").password = None;
+		daemon.check_focused_passwords();
+		assert!(daemon.panes[&1].password.is_some(), "focused shown pane checked");
+		assert!(daemon.panes[&2].password.is_none(), "hidden pane skipped");
+	}
+}

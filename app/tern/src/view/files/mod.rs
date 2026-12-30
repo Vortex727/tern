@@ -97,13 +97,12 @@ use crate::{
 };
 
 pub(in crate::view) const FILES: Sheet = sheet!("../../../styles/files.css", effects);
-const LAYOUT: Sheet = sheet!("../../../styles/files-layout.css");
+pub(in crate::view) const LAYOUT: Sheet = sheet!("../../../styles/files-layout.css");
 
 /// The stage owns delivery while switching between desktop and phone.
 /// Folder I/O still starts only on first show.
 pub(in crate::view) fn install(app: &mut Tern) {
 	let owner = app.stage.root();
-	stencil_kit::add_sheets(&mut app.ui, &[LAYOUT]);
 	let bar = super::tabbar::bar(app);
 	app.ui.attach_component_sheets(bar, "tn-tabbar", &[FILES]);
 	reactive::install::<FilesPane>(&mut app.ui, owner, ());
